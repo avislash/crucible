@@ -214,12 +214,13 @@ the aliases, functions and shell options it captures to each command.
 Exported variables don't persist between commands.
 (code.claude.com/docs/en/tools-reference.md, "Bash tool behavior")
 
-**Unverified:** third-party reports say capture only gets what the rc file
-defines when sourced non-interactively. Ubuntu-based `~/.bashrc` files
-(Pop!_OS included) start with a guard that returns early in non-interactive
-shells, so aliases defined below it may not be captured. To check on a
-given machine, ask Claude Code to run `alias` with its Bash tool; reportedly
-the captured state is also stored under `~/.claude/shell-snapshots/`.
+**Verified on the owner's laptop (2026-11-25, Pop!_OS 24.04, bash):**
+Claude Code's Bash tool picks up **no** user aliases. It runs bash
+non-interactively (flags `hmBc`, no `i`), and the standard Ubuntu guard at
+the top of `~/.bashrc` (`case $- in *i*) ;; *) return;; esac`) returns
+before any alias lines or the `~/.bash_aliases` include. Alias expansion
+itself is on, and programs on `PATH` still resolve. On another machine,
+check by asking Claude Code to run `alias` with its Bash tool.
 
 **Two rules make the requirement hold either way:**
 
@@ -237,7 +238,8 @@ the captured state is also stored under `~/.claude/shell-snapshots/`.
    ```
 
    A harness's tool shell is non-interactive, so it never sees these
-   aliases, whether or not it captures aliases in general. Inside Claude
+   aliases, whether or not it captures aliases in general. The block is
+   also appended at the end of the rc file, below any such guard. Inside Claude
    Code, `claude -p` keeps running the real binary exactly as before.
 
 Each harness adapter adds or removes only its own line inside the block.
@@ -554,7 +556,7 @@ local model route from section 1.
 - [ ] vLLM tool-calling flags in the DeepSeek recipe
 - [ ] Does NVIDIA's DCGM exporter support GB10? (Only matters if the richer DCGM metrics are wanted; the default is the light `nvidia-smi` exporter.)
 - [x] Parent and child linking: no custom headers needed; the child inherits `CRUCIBLE_SESSION_ID` and its hooks report the link, and the gateway uses `X-Claude-Code-Session-Id` (section 2, "Child sessions").
-- [x] Does Claude Code's Bash tool shell pick up user aliases? Documented: yes, from what sourcing the rc file non-interactively defines. Doesn't affect the design: crucible's aliases are interactive-only (section 2, "Shell aliases"). Check on the laptop with `alias` in Claude Code's Bash tool.
+- [x] Does Claude Code's Bash tool shell pick up user aliases? Documented: yes, from what sourcing the rc file non-interactively defines. On the owner's laptop: none, because of the `~/.bashrc` guard (verified 2026-11-25). Doesn't affect the design: crucible's aliases are interactive-only (section 2, "Shell aliases").
 - [ ] Request classification heuristics (`turn`, `title`, `quota`) hold across Claude Code versions?
 - [ ] Which other paths does Claude Code call besides `/v1/messages`?
 - [ ] How Hermes passes a session ID to the gateway, if at all (otherwise attribute by virtual key only)
