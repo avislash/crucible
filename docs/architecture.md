@@ -53,7 +53,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
  │  ├─ hermes   (PTY session)   │ net- │  └─ LiteLLM (OpenAI fmt)  │    │ node_exporter        │
  │  └─ claude-spark jobs        │ bird │ MCP gateway + servers     │◄───│ GPU exporter         │
  │ hooks · OTLP · exporters     │      │ OTel Collector            │    └──────────────────────┘
- │ your terminal attaches here  │      │ Prometheus · Phoenix      │
+ │ your terminal attaches here  │      │ Prometheus · Postgres     │
  └──────────────────────────────┘      │ event API + terminal relay│──► api.anthropic.com
                                        │ crucible web UI           │
                  any browser ◄────────►└───────────────────────────┘
@@ -315,7 +315,7 @@ Everything runs as one Docker Compose stack.
 | MCP servers | GitHub, SearXNG + search, fetch, Playwright (optional) | Tools for agents that need the web and GitHub. stdio-only servers are wrapped to serve HTTP. |
 | Telemetry | OpenTelemetry Collector | Receives OTLP from crucible services and fans it out |
 | Metrics | Prometheus | Scrapes the Sparks' exporters, and model-server metrics where an engine has them (the TensorFold recipe has none; tokens/s comes from the gateway). Receives pushed metrics from laptops. |
-| Traces and payloads | Arize Phoenix (lighter) or Langfuse (heavier) | Inputs and outputs per call, grouped by session |
+| Traces and payloads | crucible's own Postgres store (gateway, hooks, encrypted payload blocks) | Inputs and outputs per call, grouped by session, shown in crucible's inspector. Arize Phoenix is added after Phase B (section 6, "Future direction: Phoenix"). |
 | Event API and relay | Custom (`smithy-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
 | Database | PostgreSQL | crucible's events, calls and metadata, and LiteLLM's keys and spend, in separate databases in one container |
 | UI | crucible web app, served by smithy | Open from any device on NetBird |
@@ -577,7 +577,8 @@ inline.
 | Databases | PostgreSQL on the hub; SQLite only as each client's local outbox (decided 2026-11-25) |
 | Model compatibility | LiteLLM is the long-term compatibility layer between harnesses and models; model-server adapters handle engine differences. Pinned versions, upgraded deliberately. |
 | Dependency upkeep | Periodic review (about monthly) of pinned versions: LiteLLM, the model-server recipe, MCP servers, Postgres, exporters, Claude Code behavior |
-| Monitoring stack | Existing tools for collection (exporters, model-server metrics where available, LiteLLM, OpenTelemetry, Prometheus, Phoenix). Custom UI and glue only. |
+| Monitoring stack | Existing tools for collection (exporters, model-server metrics where available, LiteLLM, OpenTelemetry, Prometheus). Custom UI and glue only. |
+| Trace store and evaluations | Version 1 uses crucible's own Postgres store. Arize Phoenix is a later stage, after Phase B, for evaluations, datasets, experiments and model comparison (decided 2026-11-25). Langfuse is not planned. |
 | Filesystem MCP | None. Local file work happens on the client through the harness's own tools. |
 | Crucible's role | Workbench and control plane, not a harness |
 | Chat view and resume | Both in version 1 |
@@ -657,10 +658,44 @@ unload and status; the machine registry records each model with a state
 (available, loading, loaded, unloading) and its memory needs; and all
 model traffic goes through the hub.
 
+### Future direction: Phoenix (after Phase B)
+
+Arize Phoenix is added as a later stage, after Phase B, once crucible is
+running on the hub. It isn't needed to watch and steer agents, which is
+version 1's job; it's for judging quality and choosing models, which is
+where routing and dynamic loading lead.
+
+What it adds:
+
+- **Evaluations:** scoring responses (correctness, hallucination, tool-call
+  correctness), often with another model as judge, to compare DeepSeek and
+  Claude on real tasks.
+- **Datasets and experiments:** saving real calls into datasets and
+  re-running them against other models or prompts, side by side. This is
+  the input for deciding what to route where.
+- **Prompt playground:** replaying a captured call with edits or another
+  model.
+- **Human annotations:** marking responses good or bad.
+- **Tracing code the owner writes:** Phoenix's instrumentation libraries
+  trace custom agents and scripts that don't go through crucible's hooks.
+
+How it's added:
+
+- smithy sends its events to Phoenix through the OpenTelemetry Collector,
+  converted to Phoenix's trace conventions (OpenInference), so Phoenix
+  understands Claude Code and DeepSeek calls without changes to crucible.
+- Self-hosted on the hub, storing its data in the hub's Postgres (its own
+  database), with `PHOENIX_TELEMETRY_ENABLED=false` and
+  `PHOENIX_ALLOW_EXTERNAL_RESOURCES=false`.
+- It holds a second copy of prompts and responses, so the same rules apply
+  as for crucible's store: NetBird-only access, encryption at rest,
+  retention limits, redaction before export.
+- Expected footprint: roughly 0.5–1 GB of RAM (to be measured).
+
 ## 7. Open questions
 
 - [x] Does the Claude subscription work through the pass-through? Yes, confirmed 2026-11-25 (section 3.1).
-- [ ] Phoenix or Langfuse? (Phoenix is preferred on the VPS for its footprint.)
+- [x] Phoenix or Langfuse? Neither in version 1; Phoenix after Phase B (section 6).
 - [ ] Which MCP gateway?
 - [ ] What event or hook output does Hermes expose?
 - [x] Which engine runs DeepSeek? TensorFold native, not vLLM (section 3.2).
@@ -682,8 +717,8 @@ network), then moved in Phase B. See [setup.md](setup.md).
 
 0. **`crucible` CLI skeleton** with the `init server|node|client` and
    `doctor` commands, so each step below ships with its installer.
-1. **smithy stack:** Compose with the OpenTelemetry Collector, Prometheus,
-   Phoenix and LiteLLM (DeepSeek route); `smithy-gw` pass-through; MCP
+1. **smithy stack:** Compose with Postgres, the OpenTelemetry Collector,
+   Prometheus and LiteLLM (DeepSeek route); `smithy-gw` pass-through; MCP
    servers behind the MCP gateway.
 2. **Exporters** for the Sparks and laptops.
 3. **`smithy-api`:** the event stream and terminal relay.

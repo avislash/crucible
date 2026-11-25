@@ -87,7 +87,6 @@ crucible init server
   GitHub token (fine-grained)             › ••••••••   ✓ scopes: contents:write, pull_requests:write on 3 repos
   Web search                              › SearXNG (self-hosted, no key)
   Browser tool (Playwright)               › no   (can enable later)
-  Trace store                             › Phoenix (recommended for this machine's RAM)
   Keep full inputs/outputs for            › 30 days
   Admin login for the crucible UI         › admin / ••••••••
 
