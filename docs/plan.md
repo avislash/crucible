@@ -31,7 +31,8 @@ Proposed; confirm during review.
 | CLI framework | `spf13/cobra` | Standard for multi-command Go CLIs, generates shell completion |
 | Terminal sessions | `creack/pty` for PTYs, `golang.org/x/term` for raw mode and window size | The common, maintained choices in Go |
 | WebSockets | `coder/websocket` | Small, context-aware, maintained |
-| Hub event store | SQLite through `modernc.org/sqlite` (pure Go) | No C toolchain, so cross-compiling for ARM64 and macOS stays easy. Plenty for one person's events. |
+| Hub database | PostgreSQL, one container with separate databases for crucible and LiteLLM; Go driver `jackc/pgx` | Decided 2026-11-25. Several hub processes write concurrently (API, gateway), LiteLLM likely needs Postgres for virtual keys anyway, and it leaves room for heavier queries later. Costs about 100–300 MB RAM; backups use `pg_dump`. |
+| Client outbox | SQLite through `modernc.org/sqlite` (pure Go) | Embedded, no server; holds events only until the hub confirms them. Pure Go keeps cross-compiling easy. |
 | Payload storage | Content-addressed files on disk, encrypted (AES-256-GCM), key in the hub's config | Implements "store large blocks once" and "encryption at rest" (architecture.md 3.1, 3.3) |
 | Hub custom services | The same `crucible` binary, run as `crucible server api` and `crucible server gw` inside containers | One codebase, one release, shared event format |
 | Off-the-shelf hub services | LiteLLM, Prometheus, OpenTelemetry Collector, SearXNG, MCP servers, in Docker Compose | As decided (architecture.md section 6) |
@@ -43,7 +44,7 @@ Proposed; confirm during review.
 **Proposed simplification for review:** architecture.md names Phoenix as
 the trace store. Since `smithy-gw` records every model call itself, the
 first version could keep calls, payloads and events in crucible's own
-SQLite store and skip Phoenix entirely. Phoenix (or Langfuse) can be added
+Postgres database and skip Phoenix entirely. Phoenix (or Langfuse) can be added
 later as an extra destination through the OpenTelemetry Collector. This
 saves several GB of hub memory and removes a dependency. If accepted,
 update architecture.md section 3.
@@ -60,7 +61,8 @@ update architecture.md section 3.
 | `internal/event/` | The event format (architecture.md section 5) and its validation |
 | `internal/server/api/` | `smithy-api`: event ingest, store, live stream, terminal relay, UI serving |
 | `internal/server/gw/` | `smithy-gw`: the Anthropic pass-through |
-| `internal/store/` | SQLite event store and encrypted payload blocks |
+| `internal/store/` | Hub store (Postgres) and encrypted payload blocks |
+| `internal/outbox/` | Client outbox (SQLite): batching, delivery, caps |
 | `internal/setup/` | `init`, `harness`, `config`, `doctor`, backup and restore |
 | `smithy/` | Compose file and configs for the off-the-shelf hub services |
 | `web/` | The UI |
@@ -114,8 +116,26 @@ Done when:
 Delivers: `crucible hook` for Claude Code's SessionStart,
 UserPromptSubmit, PreToolUse, PostToolUse, SubagentStop and Stop; the
 event format with schema validation; `CRUCIBLE_SESSION_ID` set on hosted
-sessions; child-session detection; a local event log and
+sessions; child-session detection; the client outbox; and
 `crucible events --follow` for watching events in a terminal.
+
+Client outbox design:
+
+- Hooks never write to the database. `crucible hook` sends its event to
+  the service over a local socket and exits; the service is the only
+  writer.
+- The service batches events (about every 50 ms) into one SQLite
+  transaction, in write-ahead-log mode.
+- Events are deleted once the hub confirms them; normally the outbox is
+  nearly empty.
+- Large payloads (big file reads, long logs) are compressed, stored
+  separately and capped (for example 5 MB per payload, the rest truncated
+  and marked).
+- The outbox is capped (for example 1 GB or 7 days). Past the cap the
+  oldest events are dropped and a `gap` event is recorded. An agent is
+  never slowed or blocked by a full outbox.
+- Terminal output is not stored here: it streams to the hub, and each
+  session's replay buffer is a fixed-size ring.
 
 Depends on: M1.
 
@@ -128,12 +148,18 @@ Done when:
       Code is unaffected (fail open).
 - [ ] Hook overhead with the service running: under 10 ms median per
       call, measured.
+- [ ] Load test: 200 simulated concurrent agent loops (parallel agents and
+      their subagents) at 500 events/s sustained for 10 minutes, with hook
+      p99 under 10 ms and no lost events.
+- [ ] With the hub unreachable for an hour of that load, events are
+      delivered in order once it returns; past the cap, a `gap` event is
+      recorded and agents are unaffected.
 - [ ] Installing and removing the hooks restores `~/.claude/settings.json`
       exactly (byte-compare against the backup).
 
 ### M3. Hub core: event API and Anthropic pass-through
 
-Delivers: `crucible server api` (ingest from clients, SQLite store,
+Delivers: Postgres in the hub stack; `crucible server api` (ingest from clients, Postgres store,
 WebSocket live stream, pairing and machine tokens) and `crucible server gw`
 (byte-for-byte Anthropic pass-through with request classification, session
 linking, usage parsing, tokens/s, `tool.intent`, deduplicated encrypted
@@ -312,7 +338,7 @@ These apply to every milestone; each pull request is checked against them.
 
 | Question | Blocks |
 |---|---|
-| Phoenix, Langfuse, or crucible's own store first? | Confirm before M3 |
+| Phoenix, Langfuse, or only crucible's own Postgres store first? | Confirm before M3 |
 | Which MCP gateway | M8 |
 | What Hermes exposes (tool events, session IDs) | M7 |
 | vLLM tool-calling flags in the DeepSeek recipe | M7, M8 |
