@@ -11,7 +11,7 @@ There is one command-line tool, `crucible`, with a role per machine:
 | Where | Command | What it does |
 |---|---|---|
 | Hub | `crucible init server` | Installs and configures the **smithy** hub stack |
-| Each Spark | `crucible init node` | Exporters and vLLM checks, using a join token from the server |
+| Each Spark | `crucible init node` | Exporters and model-server checks, using a join token from the server |
 | Each work machine | `crucible init client` | Pairing, harness adapters, aliases, background service |
 | Anywhere | `crucible doctor` | Checks whichever roles this machine has |
 | Hub | `crucible node add <name>` | Prints the join command for a Spark |
@@ -83,7 +83,7 @@ crucible init server
   Address clients use to reach this hub   › localhost        (LAN-only for now)
   Bind services to                        › 127.0.0.1 + LAN interface en0
   Sparks (comma-separated)                › spark-01.lan, spark-02.lan
-  vLLM endpoint on the head node          › http://spark-01.lan:8000   ✓ reachable, model: deepseek-…
+  Model server on the head node           › http://spark-01.lan:8888   ✓ TensorFold, model: DeepSeek-V4.1-Flash-1017
   GitHub token (fine-grained)             › ••••••••   ✓ scopes: contents:write, pull_requests:write on 3 repos
   Web search                              › SearXNG (self-hosted, no key)
   Browser tool (Playwright)               › no   (can enable later)
@@ -126,16 +126,19 @@ Install crucible on the Spark (it is ARM64), then run that command. It:
    (about 20–40 MB). NVIDIA's DCGM exporter is offered as an option for
    richer GPU metrics: it uses roughly 150–400 MB and its GB10 support is
    unconfirmed.
-2. Checks the vLLM setup and **reports, without changing anything**:
-   - whether `/metrics` is reachable from the hub;
-   - whether tool calling is enabled (`--enable-auto-tool-choice` plus the
-     DeepSeek parser); if not, it prints the flags to add to your recipe;
-   - which interface NCCL uses, warning if it isn't the ConnectX link.
+2. Detects the model server (the TensorFold recipe) and **reports,
+   without changing anything**:
+   - the port (8888) and served model, reachable from the hub;
+   - whether an API key is set; if not, it offers to have crucible manage
+     one (see architecture.md 3.2, key management);
+   - the context setting and whether the free-memory guard leaves room;
+   - which interface NCCL and RDMA use, warning if it isn't the ConnectX
+     link.
 3. Registers the Spark with the hub, so it appears on the hardware panel.
 4. Reports what it installed and how much memory it actually uses. The
    expected total is about 40–70 MB with the default exporter. On a Spark
    that matters because the GPU and system share the 128 GB of unified
-   memory with vLLM.
+   memory with the model server, whose guard needs 112 GiB free to start.
 
 The node role leaves nothing running of crucible itself: `init node`
 installs and registers the exporters, then exits.
@@ -290,7 +293,7 @@ $ crucible doctor
   role: server
   ✓ gateway, MCP, telemetry, metrics, UI
   ✓ exposure       services bound to wt0 (NetBird) only
-  ✓ network        NetBird policies: clients ✗→ sparks:8000 (good), smithy → sparks ✓
+  ✓ network        NetBird policies: clients ✗→ sparks:8888 (good), smithy → sparks ✓
 ```
 
 The restore keeps every key and pairing, so clients and Sparks stay
@@ -371,15 +374,17 @@ Two things to watch:
 
 - **Memory.** Agents and the model share the same unified memory and GPU.
   Each agent session adds a few hundred MB, plus whatever its commands use
-  (builds, tests). Leave that headroom when setting vLLM's
-  `--gpu-memory-utilization`. `crucible doctor` warns when free memory is
-  low with both roles active.
+  (builds, tests). **On the Sparks this is discouraged:** with the
+  DeepSeek recipe's 98 GiB of weights per Spark and its 112 GiB
+  free-memory guard there is little headroom, and the recipe warns a Spark
+  can freeze if memory runs out. `crucible doctor` warns when free memory
+  is low with both roles active.
 - **Model calls still go through the hub,** even though the model is on
   the same machine. In Phase A (hub on the home network) the detour is a
   few milliseconds. In Phase B (hub on the VPS) each request goes to Ohio
   and back. That's acceptable for version 1. A possible later addition is
   a local route, where the crucible service sends calls straight to the
-  machine's own vLLM while still reporting the same events to the hub.
+  machine's own model server while still reporting the same events to the hub.
 
 ## Removing a machine
 
@@ -403,7 +408,7 @@ It checks every role the machine has:
 |---|---|
 | client | Background service running; hub reachable; pairing valid; per harness: hooks installed, telemetry flowing, model traffic going through the gateway (or falling back), alias active; Claude sign-in close to expiring; supported harnesses installed but not set up |
 | server | Every container up; both gateway routes answering; MCP servers responding; each Spark being scraped; disk space; retention purge running; payload encryption on |
-| node | Exporters up and reachable from the hub; vLLM `/metrics` reachable; tool calling enabled; NCCL on the ConnectX link; memory used by crucible's own components |
+| node | Exporters up and reachable from the hub; model server healthy and keyed; NCCL and RDMA on the ConnectX link; free-memory headroom; memory used by crucible's own components |
 | every machine | Nothing bound to a public address; in Phase B, NetBird rules match the design (for example, clients can't reach the Sparks directly) |
 
 How it reports:
@@ -430,7 +435,8 @@ When it runs:
 | Laptop missing from the map | Service not running, or the hub is unreachable | `crucible status`; in Phase B also `netbird status` |
 | Gaps in Spark metrics (Phase A) | The laptop hub was asleep | Expected; fixed by moving the hub in Phase B |
 | Claude Code works, but no model edges | Pass-through declined or failed | Expected: edges come from telemetry. `crucible init client --only claude` to retry. |
-| DeepSeek answers but never uses tools | vLLM tool calling not enabled | Add the flags reported in step 2 to the recipe and restart vLLM |
+| DeepSeek answers but never uses tools | The harness or LiteLLM isn't sending tool definitions, or the model's tool output isn't being parsed | Check the request in the inspector; run the recipe's `tools/validate.py` |
+| Model server refuses to start | Less than 112 GiB free on a Spark | Stop other software on the Spark; don't run agents there |
 | Spark tokens/s much lower than before | NCCL using the wrong interface | Pin `NCCL_SOCKET_IFNAME` to the ConnectX interface |
 | Agent hangs before a tool call | An approval is waiting | Approve or deny in the UI or the local prompt |
 | Everything works but no remote view | Hub unreachable | Sessions keep running locally; the view returns when it reconnects |
