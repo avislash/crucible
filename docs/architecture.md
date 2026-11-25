@@ -12,11 +12,15 @@ Everything lives in this repository, `crucible`:
   command-line tool, a small service on every machine you work from, the
   adapters that connect each agent harness, and the web UI (live map,
   inspector, command feed, hardware, terminals).
-- **smithy** is the name of the hub server and its stack. It hosts the
-  model gateway, the MCP servers, the telemetry collector and storage, the
-  terminal relay, and it serves the crucible web UI. Its code (Compose
-  files, `smithy-gw`, configs) lives in this repository too, and
-  `crucible init server` installs it.
+- **The crucible hub** is the server side: the machine running
+  `crucible init server`. It hosts the model gateway, the MCP servers, the
+  telemetry collector and storage, the terminal relay, and it serves the
+  crucible web UI. Its two custom processes are `crucible-gw` and
+  `crucible-api`, both the `crucible` binary. Its deployment files
+  (Compose file, configs) live in this repository too.
+
+Everything is named crucible. Which machine is the hub is a setting: the
+laptop in Phase A, a VPS in Phase B.
 
 Proposed layout (to be confirmed when coding starts):
 
@@ -24,12 +28,12 @@ Proposed layout (to be confirmed when coding starts):
 |---|---|
 | `cmd/crucible/` | The CLI and local service (Go) |
 | `internal/` | Shared Go packages, including the event format |
-| `smithy/` | The hub stack: Compose files, configs, `smithy-gw` |
+| `deploy/hub/` | The hub stack: Compose file and configs |
 | `web/` | The crucible web UI |
 | `docs/` | These documents |
 
 One CLI with a role per machine: `crucible init server` installs and
-configures the smithy stack from the same release on the hub,
+configures the hub stack from the same release on the hub machine,
 `crucible init node` sets up a Spark, and `crucible init client` sets up a
 work machine. See [setup.md](setup.md).
 
@@ -46,7 +50,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
 ## 1. Machines and what runs where
 
 ```
- laptop / any work machine              smithy (hub)                      DGX Spark ×2
+ laptop / any work machine              crucible hub                      DGX Spark ×2
  ┌──────────────────────────────┐      ┌───────────────────────────┐    ┌──────────────────────┐
  │ crucible service             │      │ gateway                   │    │ TensorFold · DeepSeek│
  │  ├─ claude   (PTY session)   │─────►│  ├─ /anthropic pass-thru  │───►│  TP=2 over ConnectX  │
@@ -62,7 +66,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
 | Machine | Runs | Notes |
 |---|---|---|
 | Work machines (laptop, …) | crucible service, harnesses, `node_exporter` | Agents run where the code, files, git credentials and tools are. Output stays local. |
-| smithy | Everything in section 3 | Phase A: runs on the laptop, home network only. Phase B: the Contabo VPS (Ohio) over NetBird. Possibly a home mini PC later. |
+| Hub | Everything in section 3 | Phase A: runs on the laptop, home network only. Phase B: the Contabo VPS (Ohio) over NetBird. Possibly a home mini PC later. |
 | spark-01, spark-02 | DeepSeek via the TensorFold recipe (section 3.2), `node_exporter`, a light `nvidia-smi`-based GPU exporter | **Reserved for inference** (node role only; owner's decision): about 40–70 MB for crucible's parts, nothing of crucible left running. No agents run here. |
 
 Roles are `server` (hosts the hub), `node` (serves models) and `client`
@@ -84,8 +88,8 @@ with services bound to localhost or the LAN interface (see
 
   | From → To | Ports | Purpose |
   |---|---|---|
-  | clients → smithy | gateway, OTLP 4317/4318, event API, UI | Model calls, telemetry, terminal relay, UI |
-  | smithy → sparks | 8888 (model server), 9100 (node), GPU exporter | Proxy model calls, scrape metrics |
+  | clients → hub | gateway, OTLP 4317/4318, event API, UI | Model calls, telemetry, terminal relay, UI |
+  | hub → sparks | 8888 (model server), 9100 (node), GPU exporter | Proxy model calls, scrape metrics |
   | clients → sparks | none | All model traffic goes through the gateway, so nothing bypasses the map |
 
 - **Spark-to-Spark traffic stays off NetBird.** The model's
@@ -93,7 +97,7 @@ with services bound to localhost or the LAN interface (see
   RoCE). The recipe detects the link and sets `NCCL_SOCKET_IFNAME` and the
   RDMA devices itself; `crucible doctor` checks it never picks the NetBird
   interface.
-- Connections go **outbound from clients to smithy**. Smithy never dials
+- Connections go **outbound from clients to the hub**. The hub never dials
   into a laptop, so laptops can move between networks.
 
 ## 2. Crucible service (on each work machine)
@@ -105,16 +109,16 @@ Responsibilities:
    this transparent: `alias claude='crucible run claude'`. The local
    terminal and the web UI can attach to the same session and both can
    type. The session is sized to whichever view last typed.
-2. **Relay terminals to smithy** so the UI can show and drive them from
+2. **Relay terminals to the hub** so the UI can show and drive them from
    any device.
 3. **Collect events**: receive hook events on a local socket and OTLP
-   telemetry, then buffer and forward them to smithy.
+   telemetry, then buffer and forward them to the hub.
 4. **List and resume past sessions** by reading each harness's saved
    sessions on disk, then resuming with the harness's own command (for
    example `claude --resume <id>`) on a new PTY.
 5. **Report local hardware** (or leave that to `node_exporter`).
 
-If smithy is unreachable, sessions keep running and local attach still
+If the hub is unreachable, sessions keep running and local attach still
 works. Events wait in a local SQLite outbox until the hub confirms them;
 past a size or age cap the oldest are dropped and a gap is recorded
 (plan.md, M2).
@@ -135,7 +139,7 @@ The alias turns this into `crucible run claude`, which:
 2. attaches the terminal window to that session as a direct pass-through:
    output goes straight to the terminal, keystrokes straight to the
    harness;
-3. registers the session with smithy, so it appears on the map and as a
+3. registers the session with the hub, so it appears on the map and as a
    tab in the UI.
 
 What you see is identical to running `claude` directly: no status bar, no
@@ -257,7 +261,7 @@ The non-interactive pass-through in `crucible run` remains as a safety net.
 | 2 | Environment at launch | `CRUCIBLE_SESSION_ID`, gateway base URL, a session header, OTLP endpoint | Routing and attribution with no harness changes. Child processes inherit the session ID. |
 | 3 | Hooks | Claude Code settings call `crucible hook` on SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, SubagentStop, Stop | Every command and tool call with its inputs and outputs |
 | 4 | Telemetry | Claude Code's OpenTelemetry export → local OTLP receiver | Tokens, cost estimates, context size, session metrics |
-| 5 | Model calls | Harness → smithy gateway directly, tagged with the session header | Request and response bodies, tokens/s, attribution |
+| 5 | Model calls | Harness → hub gateway directly, tagged with the session header | Request and response bodies, tokens/s, attribution |
 | 6 | Session files | Read the harness's saved sessions | Resume list, backfill for the chat view |
 
 Integration rules:
@@ -295,7 +299,7 @@ another. An adapter declares:
   from events and its input box types into the live session.
 - **Live map:** an orbital layout. Each agent is a core whose ring shows
   context-window use (amber at 70%, red at 90%). Stations sit on spokes:
-  shared ones go through the smithy band (Anthropic, DeepSeek, MCP
+  shared ones go through the hub band (Anthropic, DeepSeek, MCP
   servers), local ones sit below the core (shell, files, subagents, hooks,
   memory, skills). Pulses fly out and back per call, spoke thickness grows
   with use, and errors or held actions turn red. Delegated `claude-spark`
@@ -303,27 +307,27 @@ another. An adapter declares:
 - **Click any node** to filter the inspector (inputs and outputs), the
   feed and the hardware panel to that node.
 
-## 3. Smithy (the hub)
+## 3. The crucible hub
 
 Everything runs as one Docker Compose stack.
 
 | Component | Choice | Purpose |
 |---|---|---|
-| Anthropic pass-through | Custom, small (`smithy-gw`) | Forwards Claude Code traffic to `api.anthropic.com` unchanged, including the user's own auth header. Copies the response stream to record usage and tokens/s. Strips auth headers from anything stored. |
+| Anthropic pass-through | Custom, small (`crucible-gw`) | Forwards Claude Code traffic to `api.anthropic.com` unchanged, including the user's own auth header. Copies the response stream to record usage and tokens/s. Strips auth headers from anything stored. |
 | OpenAI-format gateway | LiteLLM proxy | The long-term compatibility layer between harnesses and models: routes Hermes and `claude-spark` traffic to the model servers on the Sparks (and any future model or provider). Virtual keys per agent and machine. Also exposes an Anthropic-format endpoint for `claude-spark`. |
 | MCP gateway | To decide (LiteLLM's MCP gateway or a dedicated one) | One entry point that logs every MCP call and can hold write actions for approval |
 | MCP servers | GitHub, SearXNG + search, fetch, Playwright (optional) | Tools for agents that need the web and GitHub. stdio-only servers are wrapped to serve HTTP. |
 | Telemetry | OpenTelemetry Collector | Receives OTLP from crucible services and fans it out |
 | Metrics | Prometheus | Scrapes the Sparks' exporters, and model-server metrics where an engine has them (the TensorFold recipe has none; tokens/s comes from the gateway). Receives pushed metrics from laptops. |
 | Traces and payloads | crucible's own Postgres store (gateway, hooks, encrypted payload blocks) | Inputs and outputs per call, grouped by session, shown in crucible's inspector. Arize Phoenix is added after Phase B (section 6, "Future direction: Phoenix"). |
-| Event API and relay | Custom (`smithy-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
+| Event API and relay | Custom (`crucible-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
 | Database | PostgreSQL | crucible's events, calls and metadata, and LiteLLM's keys and spend, in separate databases in one container |
-| UI | crucible web app, served by smithy | Open from any device on NetBird |
+| UI | crucible web app, served by `crucible-api` | Open from any device on NetBird |
 
 ### 3.1 Claude Code through the gateway (confirmed)
 
 Claude Code is signed in with a Claude subscription, not an API key. It is
-pointed at smithy's `/anthropic` route with `ANTHROPIC_BASE_URL`, and the
+pointed at the hub's `/anthropic` route with `ANTHROPIC_BASE_URL`, and the
 route forwards requests byte-for-byte to `api.anthropic.com`, auth
 included.
 
@@ -353,7 +357,7 @@ from telemetry and hooks.
   `message_delta` (stop reason, final `usage`, `safeguard_results`) →
   `message_stop`.
 
-#### Rules for `smithy-gw`
+#### Rules for `crucible-gw`
 
 1. **Never rebuild requests.** Forward method, path, query, headers and body
    unchanged, and stream the response back as it arrives. Read a copy on
@@ -463,7 +467,7 @@ per Spark and a 112 GiB free-memory guard, there is little room left.
 ### 3.3 Security
 
 - **Secrets:** the Anthropic API key (if any), the GitHub token and
-  LiteLLM's master key live only on smithy. Agents get virtual keys.
+  LiteLLM's master key live only on the hub. Agents get virtual keys.
 - **GitHub token:** fine-grained, limited to chosen repos, no admin or
   delete rights.
 - **Prompt injection:** web content can steer an agent. Write actions
@@ -492,12 +496,12 @@ per Spark and a 112 GiB free-memory guard, there is little room left.
 
 ### 4.1 A Hermes → DeepSeek call
 
-1. Hermes (on a PTY hosted by crucible) calls smithy's LiteLLM route with
+1. Hermes (on a PTY hosted by crucible) calls the hub's LiteLLM route with
    its virtual key, which identifies the agent and machine.
 2. LiteLLM forwards to `spark-01:8888` with the model server's key. The
    TensorFold engine runs it across both Sparks.
 3. LiteLLM records tokens and timing, and emits a span to the collector.
-4. `smithy-api` publishes `model.request` and `model.response` events. The
+4. `crucible-api` publishes `model.request` and `model.response` events. The
    map pulses the Hermes → DeepSeek spoke and updates tokens/s.
 
 ### 4.2 Claude Code delegating to the Spark (`claude-spark`)
@@ -511,7 +515,7 @@ Today the owner asks Claude Code in plain English, and it runs
   `X-Claude-Code-Session-Id` (section 2, "Child sessions"). No custom
   request headers are needed.
 - A wrapper, `claude-spark`, is only about **routing**: it sets
-  `ANTHROPIC_BASE_URL` to smithy's DeepSeek route (Anthropic format) and
+  `ANTHROPIC_BASE_URL` to the hub's DeepSeek route (Anthropic format) and
   uses a long-lived token from `claude setup-token`, then runs
   `claude -p`. One line in CLAUDE.md tells Claude Code to use it when
   asked to delegate. Without the wrapper, the owner's current setup still
@@ -528,11 +532,11 @@ Today the owner asks Claude Code in plain English, and it runs
    the UI and the local terminal.
 3. The decision goes back as the hook's response.
 
-For Hermes, smithy's MCP gateway holds the call instead.
+For Hermes, the hub's MCP gateway holds the call instead.
 
 ## 5. Event format (shared contract)
 
-Smithy owns this format and crucible consumes it. One JSON object per
+The hub (`crucible-api`) owns this format; every other part produces or consumes it. One JSON object per
 event, versioned:
 
 ```json
@@ -573,7 +577,7 @@ inline.
 | UI style | Graphical web app (rich map), not a TUI |
 | Hub location | Laptop first (Phase A), then the Contabo VPS (Phase B), possibly a home mini PC later. Always-on machine is the target. |
 | Network | Home LAN first; NetBird added in Phase B, before the hub moves off the home network. Every address and bind interface is a setting. |
-| Proxy placement | On smithy (central), with a launcher fallback to direct calls if smithy is down |
+| Proxy placement | On the hub (central), with a launcher fallback to direct calls if the hub is down |
 | Databases | PostgreSQL on the hub; SQLite only as each client's local outbox (decided 2026-11-25) |
 | Model compatibility | LiteLLM is the long-term compatibility layer between harnesses and models; model-server adapters handle engine differences. Pinned versions, upgraded deliberately. |
 | Dependency upkeep | Periodic review (about monthly) of pinned versions: LiteLLM, the model-server recipe, MCP servers, Postgres, exporters, Claude Code behavior |
@@ -681,7 +685,7 @@ What it adds:
 
 How it's added:
 
-- smithy sends its events to Phoenix through the OpenTelemetry Collector,
+- The hub sends its events to Phoenix through the OpenTelemetry Collector,
   converted to Phoenix's trace conventions (OpenInference), so Phoenix
   understands Claude Code and DeepSeek calls without changes to crucible.
 - Self-hosted on the hub, storing its data in the hub's Postgres (its own
@@ -717,11 +721,11 @@ network), then moved in Phase B. See [setup.md](setup.md).
 
 0. **`crucible` CLI skeleton** with the `init server|node|client` and
    `doctor` commands, so each step below ships with its installer.
-1. **smithy stack:** Compose with Postgres, the OpenTelemetry Collector,
-   Prometheus and LiteLLM (DeepSeek route); `smithy-gw` pass-through; MCP
+1. **Hub stack:** Compose with Postgres, the OpenTelemetry Collector,
+   Prometheus and LiteLLM (DeepSeek route); `crucible-gw` pass-through; MCP
    servers behind the MCP gateway.
 2. **Exporters** for the Sparks and laptops.
-3. **`smithy-api`:** the event stream and terminal relay.
+3. **`crucible-api`:** the event stream and terminal relay.
 4. **crucible service:** PTY sessions, `crucible run`, `crucible hook`,
    OTLP forwarding.
 5. **Adapters:** Claude Code first, then Hermes; then `claude-spark`.

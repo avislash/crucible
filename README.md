@@ -7,7 +7,7 @@ terminal sessions.
 
 - **crucible**: the CLI, the local service on each machine, the harness
   adapters and the web UI.
-- **smithy**: the hub server stack (model gateway, MCP servers, telemetry
+- **the hub**: the server side (model gateway, MCP servers, telemetry
   and storage), installed with `crucible init server`.
 
 Status: design phase, no code yet.
