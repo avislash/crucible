@@ -1,6 +1,6 @@
 # Crucible: build plan
 
-Status: draft for review · 2026-11-25
+Status: draft for review · last updated 2026-11-25 (M0: toolchain pinning, branch protection, `claude-spark` credential)
 
 This is the plan for building crucible version 1. The design it implements
 is in [architecture.md](architecture.md) (how it works) and
@@ -27,7 +27,7 @@ Proposed; confirm during review.
 
 | Area | Choice | Why |
 |---|---|---|
-| Language (CLI, local service, hub's custom parts) | Go 1.27.4 (latest), pinned in `go.mod` and CI | Single file per platform, good at long-running services and terminal sessions (decided) |
+| Language (CLI, local service, hub's custom parts) | Go 1.27.4 (latest), pinned in `go.mod` (`go 1.27.4`) and in CI (`GOTOOLCHAIN=local` plus a version check) | Single file per platform, good at long-running services and terminal sessions (decided) |
 | CLI framework | `spf13/cobra` | Standard for multi-command Go CLIs, generates shell completion |
 | Terminal sessions | `creack/pty` for PTYs, `golang.org/x/term` for raw mode and window size | The common, maintained choices in Go |
 | WebSockets | `coder/websocket` | Small, context-aware, maintained |
@@ -73,10 +73,11 @@ done. Milestones 1 and 2 are useful on the laptop before any hub exists.
 
 ### M0. Repository and pipeline
 
-Delivers: Go module (Go 1.27.4, pinned in `go.mod` with a `toolchain`
-line and in CI), folder layout, `crucible version`, CI running vet,
+Delivers: Go module (Go 1.27.4, pinned by the `go 1.27.4` line in `go.mod`
+and in CI; a separate `toolchain go1.27.4` line isn't possible, because Go
+removes a toolchain line equal to the `go` line, verified 2026-11-25), folder layout, `crucible version`, CI running vet,
 tests and lint, GoReleaser producing binaries for all four platforms,
-`main` branch with branch protection.
+`main` branch (set up by the owner; no branch protection needed, owner's decision 2026-11-25).
 
 Done when:
 - [ ] A tag produces downloadable binaries for Linux x86-64/ARM64 and macOS.
@@ -248,8 +249,9 @@ Done when:
 Delivers: LiteLLM in the stack with the DeepSeek route (OpenAI format and
 Anthropic format) and per-agent virtual keys; crucible-managed model-server
 keys (generated, given to LiteLLM, rotated); the Hermes adapter;
-`crucible harness add/remove/list`; `claude-spark` with a long-lived token
-from `claude setup-token`.
+`crucible harness add/remove/list`; `claude-spark` authenticating to the
+DeepSeek route with a LiteLLM virtual key (never the Claude sign-in token;
+architecture.md 3.1).
 
 Depends on: M3. Blocked by: what Hermes exposes for tool events and
 session IDs (architecture.md section 7).
@@ -348,7 +350,7 @@ These apply to every milestone; each pull request is checked against them.
 |---|---|
 | Which MCP gateway | M8 |
 | What Hermes exposes (tool events, session IDs) | M7 |
-| Does the recipe's Anthropic frontend serve `/v1/messages`? | M7 (optional shortcut) |
+| `claude-spark`: relation to the owner's existing sandboxed script, child linking inside its container (architecture.md section 7) | M7 |
 | Playwright in version 1 | M8 scope |
 | Request classification beyond `turn`, `title`, `quota`; other Claude Code paths | Refined during M3 |
 

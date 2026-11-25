@@ -1,6 +1,6 @@
 # Crucible: architecture
 
-Status: draft · last updated 2026-11-25 (pass-through test results added)
+Status: draft · last updated 2026-11-25 (Spark model-server facts verified; build order points to plan.md)
 
 This document records the design for a personal AI control center. It
 covers what each piece does, where it runs, how data moves between them,
@@ -67,7 +67,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
 |---|---|---|
 | Work machines (laptop, …) | crucible service, harnesses, `node_exporter` | Agents run where the code, files, git credentials and tools are. Output stays local. |
 | Hub | Everything in section 3 | Phase A: runs on the laptop, home network only. Phase B: the Contabo VPS (Ohio) over NetBird. Possibly a home mini PC later. |
-| spark-01, spark-02 | DeepSeek via the TensorFold recipe (section 3.2), `node_exporter`, a light `nvidia-smi`-based GPU exporter | **Reserved for inference** (node role only; owner's decision): about 40–70 MB for crucible's parts, nothing of crucible left running. No agents run here. |
+| spark-01, spark-02 (names are settings) | DeepSeek via the TensorFold recipe (section 3.2), `node_exporter`, a light `nvidia-smi`-based GPU exporter | **Reserved for inference** (node role only; owner's decision): about 40–70 MB for crucible's parts, nothing of crucible left running. No agents run here. |
 
 Roles are `server` (hosts the hub), `node` (serves models) and `client`
 (runs agents). They describe function, not hardware, and one machine can
@@ -200,8 +200,12 @@ The child is captured through inheritance instead:
 On the map, a child core appears tethered to its parent, with its own tool
 calls and model traffic, and fades when the child exits. The parent's Bash
 tool call is shown as the command that spawned it. This works with plain
-`claude -p`, with the owner's current Spark setup, and with `claude-spark`
-(section 4.2). Clicking a child shows its conversation from events,
+`claude -p` and with crucible's `claude-spark` (section 4.2). It does **not**
+yet work with the owner's current sandboxed `claude-spark` (checked
+2026-11-25 by reading the script): its container receives only `ANTHROPIC_*`
+and `CLAUDE_CODE_*` variables, so `CRUCIBLE_SESSION_ID` is dropped, and it has
+no `~/.claude` hooks, no `crucible` binary and no service socket (section 7).
+Clicking a child shows its conversation from events,
 read-only: prompt, tool calls, final answer. An interactive delegated job
 is just a normal hosted session.
 
@@ -318,7 +322,7 @@ Everything runs as one Docker Compose stack.
 | MCP gateway | To decide (LiteLLM's MCP gateway or a dedicated one) | One entry point that logs every MCP call and can hold write actions for approval |
 | MCP servers | GitHub, SearXNG + search, fetch, Playwright (optional) | Tools for agents that need the web and GitHub. stdio-only servers are wrapped to serve HTTP. |
 | Telemetry | OpenTelemetry Collector | Receives OTLP from crucible services and fans it out |
-| Metrics | Prometheus | Scrapes the Sparks' exporters, and model-server metrics where an engine has them (the TensorFold recipe has none; tokens/s comes from the gateway). Receives pushed metrics from laptops. |
+| Metrics | Prometheus | Scrapes the Sparks' exporters, and model-server metrics where an engine has them (TensorFold serves `/metrics`, section 3.2; per-request tokens/s comes from the gateway). Receives pushed metrics from laptops. |
 | Traces and payloads | crucible's own Postgres store (gateway, hooks, encrypted payload blocks) | Inputs and outputs per call, grouped by session, shown in crucible's inspector. Arize Phoenix is added after Phase B (section 6, "Future direction: Phoenix"). |
 | Event API and relay | Custom (`crucible-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
 | Database | PostgreSQL | crucible's events, calls and metadata, and LiteLLM's keys and spend, in separate databases in one container |
@@ -404,9 +408,15 @@ from telemetry and hooks.
 #### Sign-in lifetime
 
 Interactive sign-ins expire, and Claude Code warns a few days ahead
-(`claude auth login` to renew). Sessions crucible runs unattended, such as
-`claude-spark` jobs, should use a long-lived token from
+(`claude auth login` to renew). Unattended sessions that call Anthropic
+through the pass-through should use a long-lived token from
 `claude setup-token` rather than the interactive sign-in.
+
+**Rule:** the Claude sign-in token (interactive or `setup-token`) is only
+ever sent to Anthropic, directly or through the `/anthropic` pass-through.
+It is never
+given to LiteLLM, a model server or any other route. `claude-spark` jobs
+talk to DeepSeek, so they don't use it (section 4.2).
 
 ### 3.2 Model servers and the DeepSeek recipe
 
@@ -419,11 +429,11 @@ confirmed against the running setup):
 | Engine | TensorFold native (Zig), built from a pinned fork, in a locally built container on NVIDIA's PyTorch image. Not vLLM. |
 | Model | DeepSeek-V4.1-Flash-1017, EXL3 quantization at 2.9 bits per weight; about 98 GiB of weights per Spark |
 | Two Sparks | Tensor parallel, TP=2, one rank per Spark, over ConnectX with RDMA (RoCE) |
-| API | OpenAI-compatible on port 8888 (`/v1/models`, `/v1/chat/completions`), model name `DeepSeek-V4.1-Flash-1017`. The credits mention an Anthropic frontend; unconfirmed. |
+| API | Port 8888: OpenAI-compatible (`/v1/models`, `/v1/chat/completions`) and Anthropic-compatible (`/v1/messages`), model name `DeepSeek-V4.1-Flash-1017`. **Verified 2026-11-25:** a `/v1/messages` request returns an Anthropic-format message with `usage` (including cache fields and `output_tokens_details.thinking_tokens`); the owner's current `claude-spark` points Claude Code straight at it with no translation layer. |
 | Tool calling and thinking | Tool calling supported without extra flags; thinking on by default |
-| Context and concurrency | 1,048,576 tokens by default (524,288 is the practical limit if the head runs other software); 4 parallel streams |
+| Context and concurrency | Recipe defaults: 1,048,576 tokens (`CONTEXT`; 524,288 is the practical limit if the head runs other software) and 4 parallel streams (`PARALLEL`). **Running setup (verified 2026-11-25):** 524,288 tokens and 2 parallel streams (`/health` reports `max_batch_size: 2`; the owner chose 2). |
 | Memory guard | Refuses to start unless 112 GiB is free; the scripts warn a Spark can freeze if a rank takes all memory |
-| Metrics | No `/metrics` endpoint. Generation speed comes from the gateway's measurement of each response. |
+| Metrics | **Verified 2026-11-25:** Prometheus `/metrics` with about 37 `tensorfold:*` series (requests running and waiting, time to first token, request latency, prefill and decode time, KV-cache use, prompt-cache hits, device memory, rank-pair health), plus `/health` with live decode and prefill tokens/s and memory. Per-request generation speed still comes from the gateway's measurement of each response. |
 | Security | By default listens on all interfaces with no API key: anyone who can reach port 8888 can use the GPUs |
 
 **Why keep it rather than switch engines:** the quantization that makes a
@@ -438,7 +448,7 @@ other model. The remaining differences are handled by an adapter.
 engine type declares:
 
 - health check, port and the models it serves;
-- where to read metrics, if any (for TensorFold: none, use the gateway's);
+- where to read metrics, if any (for TensorFold: `/metrics` on the API port, plus `/health`);
 - how to start, stop and restart it (for TensorFold: the recipe's
   `start.sh` with the chosen settings);
 - **load, unload and status** for individual models, unused in version 1
@@ -506,23 +516,35 @@ per Spark and a 112 GiB free-memory guard, there is little room left.
 
 ### 4.2 Claude Code delegating to the Spark (`claude-spark`)
 
-Today the owner asks Claude Code in plain English, and it runs
-`claude -p` with the API pointed at the local Spark setup. With crucible:
+Today the owner asks Claude Code in plain English, and it runs the owner's
+own `claude-spark` script (`~/.local/bin/claude-spark`, checked 2026-11-25).
+That script points `ANTHROPIC_BASE_URL` straight at the Spark's
+`/v1/messages` with a dummy token, maps every Claude model name to DeepSeek,
+snapshots the current folder, and runs `claude -p` inside a Docker sandbox
+(`spark-sandbox`) that sees only the current folder, with the folder's
+`.git` mounted read-only. With crucible:
 
-- Parent and child are linked by inheritance, with or without a wrapper:
-  the child inherits the parent's `CRUCIBLE_SESSION_ID`, its hooks report
-  the link, and the gateway attaches its model calls by
-  `X-Claude-Code-Session-Id` (section 2, "Child sessions"). No custom
-  request headers are needed.
-- A wrapper, `claude-spark`, is only about **routing**: it sets
+- Parent and child are linked by inheritance when the child runs on the
+  host (plain `claude -p`, or a wrapper that keeps the environment, hooks
+  and service socket): the child inherits the parent's
+  `CRUCIBLE_SESSION_ID`, its hooks report the link, and the gateway
+  attaches its model calls by `X-Claude-Code-Session-Id` (section 2,
+  "Child sessions"). No custom request headers are needed. A child inside
+  the owner's current sandbox gets none of these, so until the section 7
+  item is resolved only the parent's Bash tool call that launched it
+  shows on the map.
+- A wrapper, `claude-spark`, is about **routing**: it sets
   `ANTHROPIC_BASE_URL` to the hub's DeepSeek route (Anthropic format) and
-  uses a long-lived token from `claude setup-token`, then runs
-  `claude -p`. One line in CLAUDE.md tells Claude Code to use it when
-  asked to delegate. Without the wrapper, the owner's current setup still
-  shows up on the map; its model calls just bypass the gateway.
+  authenticates with a LiteLLM virtual key for that agent and machine,
+  never the Claude sign-in token (section 3.1, "Sign-in lifetime"), then
+  runs `claude -p`. One line in CLAUDE.md tells Claude Code to use it when
+  asked to delegate. (Open, section 7: how crucible's wrapper relates to
+  the owner's existing `claude-spark`, whose sandbox and snapshots should
+  be kept, and how child linking reaches inside the sandbox.)
 - Last-resort fallback, if the environment variable is lost: match the
   parent's Bash tool call that ran `claude -p` with a session that starts
-  on the same machine moments later.
+  on the same machine moments later. This needs the child to report a
+  session at all, so it doesn't help a sandboxed child with no hooks.
 
 ### 4.3 Approval of a held action
 
@@ -703,8 +725,8 @@ How it's added:
 - [ ] Which MCP gateway?
 - [ ] What event or hook output does Hermes expose?
 - [x] Which engine runs DeepSeek? TensorFold native, not vLLM (section 3.2).
-- [ ] Does the recipe's Anthropic frontend serve `/v1/messages`? (Would let `claude-spark` skip translation; LiteLLM stays either way.)
-- [ ] Does TensorFold expose any usage or queue metrics beyond the API responses?
+- [x] Does the recipe's Anthropic frontend serve `/v1/messages`? Yes, verified 2026-11-25 (section 3.2). `claude-spark` needs no translation; LiteLLM stays either way.
+- [x] Does TensorFold expose any usage or queue metrics beyond the API responses? Yes: Prometheus `/metrics` and `/health`, verified 2026-11-25 (section 3.2).
 - [ ] How long does loading DeepSeek take on the Sparks? (Matters for dynamic loading.)
 - [ ] Does NVIDIA's DCGM exporter support GB10? (Only matters if the richer DCGM metrics are wanted; the default is the light `nvidia-smi` exporter.)
 - [x] Parent and child linking: no custom headers needed; the child inherits `CRUCIBLE_SESSION_ID` and its hooks report the link, and the gateway uses `X-Claude-Code-Session-Id` (section 2, "Child sessions").
@@ -713,21 +735,14 @@ How it's added:
 - [ ] Which other paths does Claude Code call besides `/v1/messages`?
 - [ ] How Hermes passes a session ID to the gateway, if at all (otherwise attribute by virtual key only)
 - [ ] Playwright in version 1, or later?
+- [ ] `claude-spark` (section 4.2): crucible's wrapper and the owner's existing `~/.local/bin/claude-spark` share a name. Keep the existing sandbox and snapshots? Pass `CRUCIBLE_SESSION_ID`, hooks and the service socket into the container so child linking works? (Its credential is settled: a LiteLLM virtual key, never the Claude sign-in token, section 3.1.)
 
 ## 8. Build order
 
 Everything below is built and tested in Phase A (hub on the laptop, home
 network), then moved in Phase B. See [setup.md](setup.md).
 
-0. **`crucible` CLI skeleton** with the `init server|node|client` and
-   `doctor` commands, so each step below ships with its installer.
-1. **Hub stack:** Compose with Postgres, the OpenTelemetry Collector,
-   Prometheus and LiteLLM (DeepSeek route); `crucible-gw` pass-through; MCP
-   servers behind the MCP gateway.
-2. **Exporters** for the Sparks and laptops.
-3. **`crucible-api`:** the event stream and terminal relay.
-4. **crucible service:** PTY sessions, `crucible run`, `crucible hook`,
-   OTLP forwarding.
-5. **Adapters:** Claude Code first, then Hermes; then `claude-spark`.
-6. **crucible UI:** map, inspector and feed, hardware, terminals and the
-   chat view, resume.
+The build order is the milestone list in [plan.md](plan.md) (M0–M10): the
+CLI and pipeline first, then hosted sessions and hooks on the laptop, then
+the hub core, UI, map, hardware, DeepSeek route, MCP, resume, and Phase B.
+Each milestone ships the `init` and `doctor` pieces for what it adds.

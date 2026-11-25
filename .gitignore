@@ -1,0 +1,19 @@
+# GoReleaser output
+/dist/
+# Local builds
+/crucible
+# Test and coverage output
+*.out
+coverage.*
+# Secrets and local settings (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/settings.local.json
+# Local databases (client outbox)
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
