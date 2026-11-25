@@ -27,7 +27,7 @@ Proposed; confirm during review.
 
 | Area | Choice | Why |
 |---|---|---|
-| Language (CLI, local service, hub's custom parts) | Go 1.24+ | Single file per platform, good at long-running services and terminal sessions (decided) |
+| Language (CLI, local service, hub's custom parts) | Go 1.27.4 (latest), pinned in `go.mod` and CI | Single file per platform, good at long-running services and terminal sessions (decided) |
 | CLI framework | `spf13/cobra` | Standard for multi-command Go CLIs, generates shell completion |
 | Terminal sessions | `creack/pty` for PTYs, `golang.org/x/term` for raw mode and window size | The common, maintained choices in Go |
 | WebSockets | `coder/websocket` | Small, context-aware, maintained |
@@ -74,7 +74,8 @@ done. Milestones 1 and 2 are useful on the laptop before any hub exists.
 
 ### M0. Repository and pipeline
 
-Delivers: Go module, folder layout, `crucible version`, CI running vet,
+Delivers: Go module (Go 1.27.4, pinned in `go.mod` with a `toolchain`
+line and in CI), folder layout, `crucible version`, CI running vet,
 tests and lint, GoReleaser producing binaries for all four platforms,
 `main` branch with branch protection.
 
@@ -272,7 +273,10 @@ Done when:
 Delivers: the full `crucible doctor` (all checks per capability,
 `--fix` with confirmation, exit codes); `crucible uninstall`; NetBird
 binding; `crucible server backup` and `restore`; `crucible config set
-server`; the move to the VPS.
+server`; a **security review by Mythos 5.2 before the move**, covering the
+gateway (it sees the sign-in token), the terminal relay (it can type into
+shells), pairing and machine tokens, payload encryption and redaction, and
+the NetBird access rules; then the move to the VPS.
 
 Depends on: everything above.
 
@@ -283,6 +287,11 @@ Done when:
 - [ ] After the move, every service is bound to NetBird only, clients
       can't reach the Sparks directly, and the UI works from a phone.
 - [ ] `crucible doctor` passes on every machine.
+- [ ] The Mythos 5.2 security review is done before the hub leaves the
+      home network, and every finding is fixed or explicitly accepted.
+
+A final Mythos 5.2 security review of the whole codebase follows once
+version 1 is complete.
 
 ## Cross-cutting requirements
 
