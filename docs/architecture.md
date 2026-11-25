@@ -115,6 +115,94 @@ Responsibilities:
 If smithy is unreachable, sessions keep running and local attach still
 works. Events are buffered for a while, then dropped.
 
+### What hosting looks like
+
+You keep launching harnesses in any terminal (Ghostty, Kitty, Alacritty,
+GNOME Terminal, a tmux pane, …):
+
+```console
+~/code/project $ claude
+```
+
+The alias turns this into `crucible run claude`, which:
+
+1. asks the local service to start `claude` on a new PTY it owns, in the
+   current directory and with the current environment;
+2. attaches the terminal window to that session as a direct pass-through:
+   output goes straight to the terminal, keystrokes straight to the
+   harness;
+3. registers the session with smithy, so it appears on the map and as a
+   tab in the UI.
+
+What you see is identical to running `claude` directly: no status bar, no
+prefix keys, no crucible chrome. The terminal's own fonts, colors,
+scrollback, copy and paste, links and mouse support keep working. The only
+optional change is the window title (for example `claude · project`).
+
+| You do | What happens |
+|---|---|
+| Quit the harness (`/exit`, Ctrl+D) | The session ends, as today |
+| Close the terminal window | Only the view detaches; the harness keeps running |
+| `crucible ls` | Lists running sessions, e.g. `claude · project · 2h` |
+| `crucible attach [name]` | Reattaches in any terminal, redrawing recent output. With one session, the name is optional. |
+| Open the session in the UI | The same live session in the browser; type in either place |
+| Start a session from the UI | It runs on that machine with no window; `crucible attach` brings it into a terminal later |
+
+Details:
+
+- **Names** are the harness plus the folder, numbered if needed
+  (`claude`, `claude-2`).
+- **Sizing:** a full-screen program draws for one size at a time. With two
+  views attached, the session takes the size of whichever view last typed,
+  as tmux does. Switching views causes a redraw.
+- **Terminal capabilities:** the attached terminal's type is passed
+  through, so features like Kitty graphics work. While a less capable view
+  (the browser) is driving, the harness gets the lesser capability set.
+- **Scrollback:** while attached, the terminal's own scrollback works.
+  On reattach it holds only the replayed recent output (configurable, for
+  example 10,000 lines).
+- **Inside tmux or zellij:** works; crucible adds no keybindings, so it
+  never conflicts with a multiplexer's prefix key.
+- **Escape hatch:** `command claude` (or `\claude`) runs the real binary
+  without crucible.
+- **Detach without closing the window:** not in version 1. If wanted
+  later, an SSH-style sequence (Enter, then `~.`).
+
+### Child sessions (`claude -p` launched by a harness)
+
+When a hosted harness runs another harness non-interactively, for example
+Claude Code's Bash tool running `claude -p`, the child is **not** a hosted
+session and doesn't need the alias:
+
+- Aliases normally only apply to interactive shells, and whether a
+  harness's tool shell picks them up is not something to rely on.
+- A non-interactive child's output is read by the parent as text. Putting
+  it on a PTY could change its formatting and what the parent receives.
+
+The child is captured through inheritance instead:
+
+1. crucible starts every hosted session with `CRUCIBLE_SESSION_ID` set.
+   Every process the harness launches inherits it, including `claude -p`.
+2. The child loads the same Claude Code settings, so its hooks fire. Its
+   first hook sees its own Claude session ID plus the inherited
+   `CRUCIBLE_SESSION_ID`, and reports itself as a child of that session.
+3. The child's model calls carry its own `X-Claude-Code-Session-Id`, so the
+   gateway attaches them to the child.
+
+On the map, a child core appears tethered to its parent, with its own tool
+calls and model traffic, and fades when the child exits. The parent's Bash
+tool call is shown as the command that spawned it. This works with plain
+`claude -p`, with the owner's current Spark setup, and with `claude-spark`
+(section 4.2). Clicking a child shows its conversation from events,
+read-only: prompt, tool calls, final answer. An interactive delegated job
+is just a normal hosted session.
+
+**`crucible run` is safe in non-interactive contexts.** If it is invoked
+without a terminal on input or output, or with `-p` for Claude (for
+example because an alias did reach a tool shell, or from a script), it
+skips hosting and runs the program directly, passing input, output and the
+exit code through unchanged.
+
 ### How a harness connects (the six channels)
 
 | # | Channel | Mechanism | Gives crucible |
@@ -319,20 +407,18 @@ this against the current recipe.
 Today the owner asks Claude Code in plain English, and it runs
 `claude -p` with the API pointed at the local Spark setup. With crucible:
 
-- A wrapper, `claude-spark`, sets `ANTHROPIC_BASE_URL` to smithy's
-  DeepSeek route (Anthropic format), sets `CRUCIBLE_PARENT_SESSION` to the
-  parent's session ID, then runs `claude -p`.
-- Hooks run as child processes of Claude Code and inherit its
-  environment, so the child's SessionStart hook reports both its own
-  session ID and `CRUCIBLE_PARENT_SESSION`. The gateway then links the
-  child's model calls by `X-Claude-Code-Session-Id`. No custom request
-  headers are needed.
-- One line in CLAUDE.md tells Claude Code to use `claude-spark` when asked
-  to delegate.
-- The child session loads the same user settings, so its hooks and
-  telemetry work automatically. On the map it appears as a child core
-  tethered to its parent.
-- Fallback without the wrapper: link parent and child by matching the
+- Parent and child are linked by inheritance, with or without a wrapper:
+  the child inherits the parent's `CRUCIBLE_SESSION_ID`, its hooks report
+  the link, and the gateway attaches its model calls by
+  `X-Claude-Code-Session-Id` (section 2, "Child sessions"). No custom
+  request headers are needed.
+- A wrapper, `claude-spark`, is only about **routing**: it sets
+  `ANTHROPIC_BASE_URL` to smithy's DeepSeek route (Anthropic format) and
+  uses a long-lived token from `claude setup-token`, then runs
+  `claude -p`. One line in CLAUDE.md tells Claude Code to use it when
+  asked to delegate. Without the wrapper, the owner's current setup still
+  shows up on the map; its model calls just bypass the gateway.
+- Last-resort fallback, if the environment variable is lost: match the
   parent's Bash tool call that ran `claude -p` with a session that starts
   on the same machine moments later.
 
@@ -427,7 +513,8 @@ local model route from section 1.
 - [ ] What event or hook output does Hermes expose?
 - [ ] vLLM tool-calling flags in the DeepSeek recipe
 - [ ] Does NVIDIA's DCGM exporter support GB10? (Only matters if the richer DCGM metrics are wanted; the default is the light `nvidia-smi` exporter.)
-- [x] Parent and child linking: not needed as custom headers; use `X-Claude-Code-Session-Id` plus `CRUCIBLE_PARENT_SESSION` in hooks (section 4.2).
+- [x] Parent and child linking: no custom headers needed; the child inherits `CRUCIBLE_SESSION_ID` and its hooks report the link, and the gateway uses `X-Claude-Code-Session-Id` (section 2, "Child sessions").
+- [ ] Does Claude Code's Bash tool shell pick up user aliases? (Doesn't affect the design, since `crucible run` passes through when non-interactive, but worth knowing.)
 - [ ] Request classification heuristics (`turn`, `title`, `quota`) hold across Claude Code versions?
 - [ ] Which other paths does Claude Code call besides `/v1/messages`?
 - [ ] How Hermes passes a session ID to the gateway, if at all (otherwise attribute by virtual key only)
