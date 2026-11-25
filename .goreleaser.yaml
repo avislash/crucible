@@ -1,0 +1,48 @@
+version: 2
+
+project_name: crucible
+
+builds:
+  - id: crucible
+    main: ./cmd/crucible
+    binary: crucible
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w -X github.com/avislash/crucible/internal/version.Version={{ .Version }} -X github.com/avislash/crucible/internal/version.Commit={{ .FullCommit }} -X github.com/avislash/crucible/internal/version.Date={{ .CommitDate }}
+
+archives:
+  - formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-dev"
+
+changelog:
+  use: git
+  sort: asc
+  filters:
+    exclude:
+      - "^Docs:"
+
+release:
+  prerelease: auto
+  draft: false
+
+report_sizes: true
