@@ -10,7 +10,7 @@ There is one command-line tool, `crucible`, with a role per machine:
 
 | Where | Command | What it does |
 |---|---|---|
-| Hub | `crucible init server` | Installs and configures the **smithy** hub stack |
+| Hub | `crucible init server` | Installs and configures the hub stack |
 | Each Spark | `crucible init node` | Exporters and model-server checks, using a join token from the server |
 | Each work machine | `crucible init client` | Pairing, harness adapters, aliases, background service |
 | Anywhere | `crucible doctor` | Checks whichever roles this machine has |
@@ -24,7 +24,7 @@ Separate `node` and `client` setup is a version 1 simplification. The goal
 is for the two to become interchangeable, so any machine can serve models,
 run agents or both (architecture.md, section 6, "Future direction").
 
-The CLI and the smithy stack live in the same repository and ship in the
+The CLI and the hub stack live in the same repository and ship in the
 same release, so their versions always match.
 
 ## Two phases
@@ -73,8 +73,8 @@ $ <install crucible, see step 3>
 $ crucible init server
 ```
 
-It asks a few questions, installs the smithy stack under
-`~/.crucible/smithy` on a laptop (or `/opt/smithy` on a server), and
+It asks a few questions, installs the hub stack under
+`~/.crucible/hub` on a laptop (or `/opt/crucible` on a server), and
 writes `.env` plus generated configs. It never prints secrets back.
 
 ```
@@ -90,9 +90,9 @@ crucible init server
   Keep full inputs/outputs for            › 30 days
   Admin login for the crucible UI         › admin / ••••••••
 
-  ✓ Generated LiteLLM master key, smithy API signing key
+  ✓ Generated LiteLLM master key, crucible-api signing key
   ✓ Wrote .env, config/litellm.yaml, config/otel-collector.yaml, config/prometheus.yml
-  ✓ Installed smithy stack 0.1.0 to ~/.crucible/smithy
+  ✓ Installed hub stack 0.1.0 to ~/.crucible/hub
   Start it now? [Y/n]   ✓ docker compose up -d
 ```
 
@@ -172,7 +172,7 @@ backed up, and undoable with `crucible uninstall`.
 crucible init client
 
   1/7  Find the hub
-       Hub address › localhost                      ✓ smithy 0.1.0 on this machine
+       Hub address › localhost                      ✓ crucible hub 0.1.0 on this machine
 
   2/7  Pair this machine
        Approve this device in the crucible UI:  http://localhost:8800/pair
@@ -270,10 +270,11 @@ from your phone or elsewhere arrives with Phase B.
 
 1. Install NetBird on the VPS, both Sparks and each work machine, and log
    them into your network.
-2. Create groups: `smithy`, `sparks`, `clients`.
+2. Create groups: `hub`, `sparks`, `clients`.
 3. Add the access policies from architecture.md (section 1, Networking).
    The key rule: clients reach the Sparks only through the hub.
-4. Note the NetBird DNS names, for example `smithy.<your-netbird-domain>`.
+4. Note the NetBird DNS names, for example `<vps-name>.<your-netbird-domain>`
+   for the VPS that becomes the hub.
 5. Check that Spark-to-Spark traffic still uses ConnectX:
    `crucible doctor` on each Spark warns if NCCL picks the NetBird
    interface.
@@ -282,17 +283,17 @@ from your phone or elsewhere arrives with Phase B.
 
 ```console
 # on the laptop
-$ crucible server backup ~/smithy-backup.tar.zst      # configs, keys, data volumes
+$ crucible server backup ~/crucible-hub-backup.tar.zst      # configs, keys, data volumes
 $ crucible server stop
 
 # on the VPS (crucible installed)
-$ crucible server restore ~/smithy-backup.tar.zst \
-    --address smithy.<your-netbird-domain> --bind netbird
+$ crucible server restore ~/crucible-hub-backup.tar.zst \
+    --address <vps-name>.<your-netbird-domain> --bind netbird
 $ crucible doctor
   role: server
   ✓ gateway, MCP, telemetry, metrics, UI
   ✓ exposure       services bound to wt0 (NetBird) only
-  ✓ network        NetBird policies: clients ✗→ sparks:8888 (good), smithy → sparks ✓
+  ✓ network        NetBird policies: clients ✗→ sparks:8888 (good), hub → sparks ✓
 ```
 
 The restore keeps every key and pairing, so clients and Sparks stay
@@ -302,7 +303,7 @@ scrapes them.
 ### 6. Point each work machine at the new hub
 
 ```console
-$ crucible config set server smithy.<your-netbird-domain>
+$ crucible config set server <vps-name>.<your-netbird-domain>
   ✓ updated Claude Code base URL, Hermes endpoint, OTLP endpoint, claude-spark
   ✓ reconnected · "laptop" is on the map
 ```
@@ -311,7 +312,7 @@ Then, on the laptop, remove the old hub's containers and data:
 `crucible server uninstall`.
 
 Remote access now works from anything on NetBird, your phone included:
-`https://smithy.<your-netbird-domain>`.
+`https://<vps-name>.<your-netbird-domain>`.
 
 ---
 

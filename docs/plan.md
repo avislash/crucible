@@ -56,12 +56,12 @@ architecture.md section 6, "Future direction: Phoenix").
 | `internal/hook/` | `crucible hook`: reads hook input, forwards, fails open |
 | `internal/adapter/` | Harness adapters: `claude`, `hermes`, `generic` |
 | `internal/event/` | The event format (architecture.md section 5) and its validation |
-| `internal/server/api/` | `smithy-api`: event ingest, store, live stream, terminal relay, UI serving |
-| `internal/server/gw/` | `smithy-gw`: the Anthropic pass-through |
+| `internal/server/api/` | `crucible-api`: event ingest, store, live stream, terminal relay, UI serving |
+| `internal/server/gw/` | `crucible-gw`: the Anthropic pass-through |
 | `internal/store/` | Hub store (Postgres) and encrypted payload blocks |
 | `internal/outbox/` | Client outbox (SQLite): batching, delivery, caps |
 | `internal/setup/` | `init`, `harness`, `config`, `doctor`, backup and restore |
-| `smithy/` | Compose file and configs for the off-the-shelf hub services |
+| `deploy/hub/` | Compose file and configs for the hub stack |
 | `web/` | The UI |
 | `testdata/` | Sanitized captures and fixtures. Never real tokens or personal data. |
 | `docs/` | Design and plan |
