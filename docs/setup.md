@@ -350,8 +350,12 @@ affects another.
 
 ## One machine, several roles
 
-Roles combine. For example, to run agents directly on a Spark that also
-serves DeepSeek:
+Roles combine. The expected case is a workstation that runs agents and
+is also powerful enough to serve a lightweight model (for example with
+Ollama or llama.cpp). The Sparks are reserved for inference and stay node
+only.
+
+On such a workstation:
 
 ```console
 $ crucible init node --server <hub> --token …
@@ -374,11 +378,9 @@ Two things to watch:
 
 - **Memory.** Agents and the model share the same unified memory and GPU.
   Each agent session adds a few hundred MB, plus whatever its commands use
-  (builds, tests). **On the Sparks this is discouraged:** with the
-  DeepSeek recipe's 98 GiB of weights per Spark and its 112 GiB
-  free-memory guard there is little headroom, and the recipe warns a Spark
-  can freeze if memory runs out. `crucible doctor` warns when free memory
-  is low with both roles active.
+  (builds, tests). Leave that headroom in the model server's memory
+  settings. `crucible doctor` warns when free memory is low with both
+  roles active. (Not a concern on the Sparks, which run no agents.)
 - **Model calls still go through the hub,** even though the model is on
   the same machine. In Phase A (hub on the home network) the detour is a
   few milliseconds. In Phase B (hub on the VPS) each request goes to Ohio

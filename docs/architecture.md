@@ -63,7 +63,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
 |---|---|---|
 | Work machines (laptop, …) | crucible service, harnesses, `node_exporter` | Agents run where the code, files, git credentials and tools are. Output stays local. |
 | smithy | Everything in section 3 | Phase A: runs on the laptop, home network only. Phase B: the Contabo VPS (Ohio) over NetBird. Possibly a home mini PC later. |
-| spark-01, spark-02 | DeepSeek via the TensorFold recipe (section 3.2), `node_exporter`, a light `nvidia-smi`-based GPU exporter | Model serving only (node role): about 40–70 MB for crucible's parts, nothing of crucible left running. Adding the client role to run agents here is optional. |
+| spark-01, spark-02 | DeepSeek via the TensorFold recipe (section 3.2), `node_exporter`, a light `nvidia-smi`-based GPU exporter | **Reserved for inference** (node role only; owner's decision): about 40–70 MB for crucible's parts, nothing of crucible left running. No agents run here. |
 
 Roles are `server` (hosts the hub), `node` (serves models) and `client`
 (runs agents). They describe function, not hardware, and one machine can
@@ -456,10 +456,9 @@ hand. Agents get LiteLLM virtual keys, never model-server keys. The
 recipe's open-by-default port is closed this way, and by the NetBird rules
 in Phase B.
 
-**Running agents on a Spark is discouraged.** With about 98 GiB of
-weights per Spark and a 112 GiB free-memory guard, there is little room
-left. The client role on a Spark, especially the head, risks the engine
-failing to start or the machine freezing.
+**The Sparks are reserved for inference** (owner's decision). No agents
+run on them. That also suits the hardware: with about 98 GiB of weights
+per Spark and a 112 GiB free-memory guard, there is little room left.
 
 ### 3.3 Security
 
@@ -588,9 +587,10 @@ inline.
 Version 1 keeps `node` and `client` as separate roles, set up with
 separate commands. The long-term goal is for them to be interchangeable:
 any machine can serve models, run agents, or both, without the owner
-thinking in roles. For example, a Spark should be able to pick up agent
-sessions, and a client with a GPU should be able to serve a model the
-gateway routes to.
+thinking in roles. The expected case is a workstation powerful enough to
+run a lightweight model: registered as both a client (running agents)
+and a node (serving that model to the gateway). The Sparks stay
+inference-only.
 
 To keep that cheap later, version 1 should already:
 
