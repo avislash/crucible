@@ -14,3 +14,4 @@ Status: design phase, no code yet.
 
 - [Architecture](docs/architecture.md)
 - [First-time setup](docs/setup.md)
+- [Build plan](docs/plan.md)
