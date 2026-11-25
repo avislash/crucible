@@ -41,13 +41,10 @@ Proposed; confirm during review.
 | Releases | GoReleaser: Linux x86-64 and ARM64, macOS ARM64 and x86-64 | Single files per platform, checksums, changelog |
 | CI | GitHub Actions: `go vet`, `go test`, UI build and lint, release on tags | Standard |
 
-**Proposed simplification for review:** architecture.md names Phoenix as
-the trace store. Since `smithy-gw` records every model call itself, the
-first version could keep calls, payloads and events in crucible's own
-Postgres database and skip Phoenix entirely. Phoenix (or Langfuse) can be added
-later as an extra destination through the OpenTelemetry Collector. This
-saves several GB of hub memory and removes a dependency. If accepted,
-update architecture.md section 3.
+**Trace store:** version 1 keeps calls, payloads and events in crucible's
+own Postgres database. Arize Phoenix comes after Phase B, as an extra
+destination through the OpenTelemetry Collector (decided 2026-11-25;
+architecture.md section 6, "Future direction: Phoenix").
 
 ## Repository layout
 
@@ -349,7 +346,6 @@ These apply to every milestone; each pull request is checked against them.
 
 | Question | Blocks |
 |---|---|
-| Phoenix, Langfuse, or only crucible's own Postgres store first? | Confirm before M3 |
 | Which MCP gateway | M8 |
 | What Hermes exposes (tool events, session IDs) | M7 |
 | Does the recipe's Anthropic frontend serve `/v1/messages`? | M7 (optional shortcut) |
@@ -360,7 +356,9 @@ These apply to every milestone; each pull request is checked against them.
 
 - A local model route that skips the hub (architecture.md section 1).
 - Automatic capability detection and a single `crucible init`.
-- Langfuse, DCGM and Playwright unless chosen above.
+- Phoenix (planned after Phase B: evaluations, datasets, experiments,
+  model comparison). Langfuse is not planned.
+- DCGM and Playwright unless chosen above.
 - Dynamic model loading and unloading (architecture.md section 6); the
   adapter interface and model registry are ready for it.
 - Model-server adapters other than TensorFold.
