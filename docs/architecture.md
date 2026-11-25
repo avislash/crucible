@@ -174,8 +174,8 @@ When a hosted harness runs another harness non-interactively, for example
 Claude Code's Bash tool running `claude -p`, the child is **not** a hosted
 session and doesn't need the alias:
 
-- Aliases normally only apply to interactive shells, and whether a
-  harness's tool shell picks them up is not something to rely on.
+- crucible's own aliases are interactive-only (see "Shell aliases" below),
+  so they never reach a harness's tool shell.
 - A non-interactive child's output is read by the parent as text. Putting
   it on a PTY could change its formatting and what the parent receives.
 
@@ -199,9 +199,49 @@ is just a normal hosted session.
 
 **`crucible run` is safe in non-interactive contexts.** If it is invoked
 without a terminal on input or output, or with `-p` for Claude (for
-example because an alias did reach a tool shell, or from a script), it
-skips hosting and runs the program directly, passing input, output and the
-exit code through unchanged.
+example from a script), it skips hosting and runs the program directly,
+passing input, output and the exit code through unchanged.
+
+### Shell aliases
+
+**Requirement:** crucible must not change what a harness's tool shell
+sees. If Claude Code's Bash tool picks up the user's aliases today, it
+keeps doing so; if it doesn't, crucible doesn't make it start.
+
+**What Claude Code does today (documented):** the Bash tool starts a
+non-interactive shell, sources `~/.bashrc` (or `~/.zshrc`), and applies
+the aliases, functions and shell options it captures to each command.
+Exported variables don't persist between commands.
+(code.claude.com/docs/en/tools-reference.md, "Bash tool behavior")
+
+**Unverified:** third-party reports say capture only gets what the rc file
+defines when sourced non-interactively. Ubuntu-based `~/.bashrc` files
+(Pop!_OS included) start with a guard that returns early in non-interactive
+shells, so aliases defined below it may not be captured. To check on a
+given machine, ask Claude Code to run `alias` with its Bash tool; reportedly
+the captured state is also stored under `~/.claude/shell-snapshots/`.
+
+**Two rules make the requirement hold either way:**
+
+1. crucible never edits the user's existing aliases, functions, or any
+   part of the rc file outside its own block.
+2. crucible's block is interactive-only:
+
+   ```bash
+   # >>> crucible >>>
+   if [[ $- == *i* ]]; then
+     alias claude='crucible run claude'
+     alias hermes='crucible run hermes'
+   fi
+   # <<< crucible <<<
+   ```
+
+   A harness's tool shell is non-interactive, so it never sees these
+   aliases, whether or not it captures aliases in general. Inside Claude
+   Code, `claude -p` keeps running the real binary exactly as before.
+
+Each harness adapter adds or removes only its own line inside the block.
+The non-interactive pass-through in `crucible run` remains as a safety net.
 
 ### How a harness connects (the six channels)
 
@@ -514,7 +554,7 @@ local model route from section 1.
 - [ ] vLLM tool-calling flags in the DeepSeek recipe
 - [ ] Does NVIDIA's DCGM exporter support GB10? (Only matters if the richer DCGM metrics are wanted; the default is the light `nvidia-smi` exporter.)
 - [x] Parent and child linking: no custom headers needed; the child inherits `CRUCIBLE_SESSION_ID` and its hooks report the link, and the gateway uses `X-Claude-Code-Session-Id` (section 2, "Child sessions").
-- [ ] Does Claude Code's Bash tool shell pick up user aliases? (Doesn't affect the design, since `crucible run` passes through when non-interactive, but worth knowing.)
+- [x] Does Claude Code's Bash tool shell pick up user aliases? Documented: yes, from what sourcing the rc file non-interactively defines. Doesn't affect the design: crucible's aliases are interactive-only (section 2, "Shell aliases"). Check on the laptop with `alias` in Claude Code's Bash tool.
 - [ ] Request classification heuristics (`turn`, `title`, `quota`) hold across Claude Code versions?
 - [ ] Which other paths does Claude Code call besides `/v1/messages`?
 - [ ] How Hermes passes a session ID to the gateway, if at all (otherwise attribute by virtual key only)

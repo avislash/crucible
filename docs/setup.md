@@ -199,7 +199,8 @@ crucible init client
        Tool events: using Hermes's event output   (or: gateway-only, see docs)
 
   6/7  Shell
-       Add aliases to ~/.zshrc so sessions run under crucible?
+       Add aliases to ~/.bashrc so sessions run under crucible?
+       (interactive shells only; Claude Code's tool shell is unaffected)
          alias claude='crucible run claude'
          alias hermes='crucible run hermes'                       [Y/n]
        Install the crucible service (starts at login, launchd/systemd)? [Y/n]
@@ -223,7 +224,7 @@ What it changes, for reference:
 | `~/.claude/settings.json` | Hooks; telemetry env; `ANTHROPIC_BASE_URL` (if 4c accepted) | Restored from backup |
 | `~/.claude/CLAUDE.md` | One delegation line (if 4d accepted) | Line removed |
 | Hermes config | Model base URL and key | Restored from backup |
-| Shell rc file | Two aliases, in a marked block | Block removed |
+| Shell rc file | Aliases in a marked block that only applies to interactive shells; nothing else in the file is touched | Block removed |
 | Login items | crucible service (and `node_exporter`, if chosen) | Removed |
 | Keychain | Machine token | Deleted and revoked on the hub |
 
@@ -340,8 +341,8 @@ $ crucible harness add hermes
 | `crucible harness remove <name>` | Undoes only that harness's changes; the others are untouched |
 | `crucible harness add --generic <name> --cmd "<command>"` | For a harness with no adapter: hosted sessions, the terminal in the UI, and model calls through the gateway if it accepts a base URL, but no detailed tool events |
 
-Each adapter keeps its changes separate: its own marked block in the shell
-config, its own backups and its own gateway key. Removing one never
+Each adapter keeps its changes separate: its own line in crucible's
+interactive-only alias block, its own backups and its own gateway key. Removing one never
 affects another.
 
 ## One machine, several roles
