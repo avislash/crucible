@@ -113,7 +113,9 @@ Responsibilities:
 5. **Report local hardware** (or leave that to `node_exporter`).
 
 If smithy is unreachable, sessions keep running and local attach still
-works. Events are buffered for a while, then dropped.
+works. Events wait in a local SQLite outbox until the hub confirms them;
+past a size or age cap the oldest are dropped and a gap is recorded
+(plan.md, M2).
 
 ### What hosting looks like
 
@@ -313,6 +315,7 @@ Everything runs as one Docker Compose stack.
 | Metrics | Prometheus | Scrapes the Sparks' exporters and vLLM `/metrics`. Receives pushed metrics from laptops. |
 | Traces and payloads | Arize Phoenix (lighter) or Langfuse (heavier) | Inputs and outputs per call, grouped by session |
 | Event API and relay | Custom (`smithy-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
+| Database | PostgreSQL | crucible's events, calls and metadata, and LiteLLM's keys and spend, in separate databases in one container |
 | UI | crucible web app, served by smithy | Open from any device on NetBird |
 
 ### 3.1 Claude Code through the gateway (confirmed)
@@ -518,6 +521,7 @@ inline.
 | Hub location | Laptop first (Phase A), then the Contabo VPS (Phase B), possibly a home mini PC later. Always-on machine is the target. |
 | Network | Home LAN first; NetBird added in Phase B, before the hub moves off the home network. Every address and bind interface is a setting. |
 | Proxy placement | On smithy (central), with a launcher fallback to direct calls if smithy is down |
+| Databases | PostgreSQL on the hub; SQLite only as each client's local outbox (decided 2026-11-25) |
 | Monitoring stack | Existing tools for collection (exporters, vLLM metrics, LiteLLM, OpenTelemetry, Prometheus, Phoenix). Custom UI and glue only. |
 | Filesystem MCP | None. Local file work happens on the client through the harness's own tools. |
 | Crucible's role | Workbench and control plane, not a harness |
