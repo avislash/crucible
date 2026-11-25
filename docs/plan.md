@@ -225,7 +225,9 @@ Done when:
 
 Delivers: Prometheus and the exporters in the hub stack; the light
 `nvidia-smi` GPU exporter; `crucible node add` and `crucible init node`
-with the vLLM and NCCL checks and the memory report; the hardware panel;
+with the model-server, NCCL/RDMA and memory checks; the TensorFold
+model-server adapter (architecture.md 3.2, with load/unload/status in the
+interface but unused); the hardware panel;
 the machine registry with capabilities (architecture.md section 6,
 "Future direction").
 
@@ -236,21 +238,24 @@ Done when:
       temperature, updated every few seconds.
 - [ ] `init node` reports its real memory use on a Spark (target: under
       100 MB) and leaves nothing of crucible running.
-- [ ] `init node` reports, without changing anything, whether vLLM tool
-      calling is enabled and which interface NCCL uses.
+- [ ] `init node` detects the TensorFold recipe and reports, without
+      changing anything, its port, model, key status, context setting and
+      which interface NCCL and RDMA use.
+- [ ] The DeepSeek model is registered with its state and memory needs,
+      and added to LiteLLM automatically.
 - [ ] Machines register as one identity with a set of capabilities, not
       as role-specific installs.
 
 ### M7. DeepSeek route, Hermes and `claude-spark`
 
 Delivers: LiteLLM in the stack with the DeepSeek route (OpenAI format and
-Anthropic format) and per-agent virtual keys; the Hermes adapter;
+Anthropic format) and per-agent virtual keys; crucible-managed model-server
+keys (generated, given to LiteLLM, rotated); the Hermes adapter;
 `crucible harness add/remove/list`; `claude-spark` with a long-lived token
 from `claude setup-token`.
 
 Depends on: M3. Blocked by: what Hermes exposes for tool events and
-session IDs (architecture.md section 7); vLLM tool-calling flags in the
-DeepSeek recipe.
+session IDs (architecture.md section 7).
 
 Done when:
 - [ ] Hermes runs hosted, its model calls go through LiteLLM to the
@@ -259,8 +264,10 @@ Done when:
       reach DeepSeek through the hub and show as a tethered child.
 - [ ] Adding or removing Hermes doesn't change any Claude Code
       configuration (byte-compare).
-- [ ] Clients can't reach the Sparks' vLLM port directly once the access
-      rules apply (checked again in M10).
+- [ ] The model server only accepts requests with the crucible-managed
+      key; LiteLLM holds it, agents never see it.
+- [ ] Clients can't reach the Sparks' model-server port directly once the
+      access rules apply (checked again in M10).
 
 ### M8. MCP servers and approvals
 
@@ -333,6 +340,10 @@ These apply to every milestone; each pull request is checked against them.
   interfaces.
 - **Measure, don't assume.** Memory, latency and throughput claims in the
   docs are replaced by measurements as milestones land.
+- **Review dependencies periodically** (about monthly): pinned versions of
+  LiteLLM, the model-server recipe, MCP servers, Postgres, exporters and
+  Go modules, plus any change in Claude Code's traffic. Upgrade
+  deliberately, one at a time, with the relevant checks rerun.
 
 ## Open questions that block milestones
 
@@ -341,7 +352,7 @@ These apply to every milestone; each pull request is checked against them.
 | Phoenix, Langfuse, or only crucible's own Postgres store first? | Confirm before M3 |
 | Which MCP gateway | M8 |
 | What Hermes exposes (tool events, session IDs) | M7 |
-| vLLM tool-calling flags in the DeepSeek recipe | M7, M8 |
+| Does the recipe's Anthropic frontend serve `/v1/messages`? | M7 (optional shortcut) |
 | Playwright in version 1 | M8 scope |
 | Request classification beyond `turn`, `title`, `quota`; other Claude Code paths | Refined during M3 |
 
@@ -350,5 +361,8 @@ These apply to every milestone; each pull request is checked against them.
 - A local model route that skips the hub (architecture.md section 1).
 - Automatic capability detection and a single `crucible init`.
 - Langfuse, DCGM and Playwright unless chosen above.
+- Dynamic model loading and unloading (architecture.md section 6); the
+  adapter interface and model registry are ready for it.
+- Model-server adapters other than TensorFold.
 - Detaching without closing the window.
 - Windows support.

@@ -48,7 +48,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
 ```
  laptop / any work machine              smithy (hub)                      DGX Spark ×2
  ┌──────────────────────────────┐      ┌───────────────────────────┐    ┌──────────────────────┐
- │ crucible service             │      │ gateway                   │    │ vLLM · DeepSeek      │
+ │ crucible service             │      │ gateway                   │    │ TensorFold · DeepSeek│
  │  ├─ claude   (PTY session)   │─────►│  ├─ /anthropic pass-thru  │───►│  TP=2 over ConnectX  │
  │  ├─ hermes   (PTY session)   │ net- │  └─ LiteLLM (OpenAI fmt)  │    │ node_exporter        │
  │  └─ claude-spark jobs        │ bird │ MCP gateway + servers     │◄───│ GPU exporter         │
@@ -63,7 +63,7 @@ UI mockup: the "Crucible" design artifact (private to the owner).
 |---|---|---|
 | Work machines (laptop, …) | crucible service, harnesses, `node_exporter` | Agents run where the code, files, git credentials and tools are. Output stays local. |
 | smithy | Everything in section 3 | Phase A: runs on the laptop, home network only. Phase B: the Contabo VPS (Ohio) over NetBird. Possibly a home mini PC later. |
-| spark-01, spark-02 | vLLM (DeepSeek), `node_exporter`, a light `nvidia-smi`-based GPU exporter | Model serving only (node role): about 40–70 MB for crucible's parts, nothing of crucible left running. Adding the client role to run agents here is optional. |
+| spark-01, spark-02 | DeepSeek via the TensorFold recipe (section 3.2), `node_exporter`, a light `nvidia-smi`-based GPU exporter | Model serving only (node role): about 40–70 MB for crucible's parts, nothing of crucible left running. Adding the client role to run agents here is optional. |
 
 Roles are `server` (hosts the hub), `node` (serves models) and `client`
 (runs agents). They describe function, not hardware, and one machine can
@@ -85,12 +85,14 @@ with services bound to localhost or the LAN interface (see
   | From → To | Ports | Purpose |
   |---|---|---|
   | clients → smithy | gateway, OTLP 4317/4318, event API, UI | Model calls, telemetry, terminal relay, UI |
-  | smithy → sparks | 8000 (vLLM), 9100 (node), GPU exporter | Proxy model calls, scrape metrics |
+  | smithy → sparks | 8888 (model server), 9100 (node), GPU exporter | Proxy model calls, scrape metrics |
   | clients → sparks | none | All model traffic goes through the gateway, so nothing bypasses the map |
 
-- **Spark-to-Spark traffic stays off NetBird.** vLLM's tensor-parallel
-  traffic must use the direct ConnectX link. Pin NCCL to that interface,
-  for example with `NCCL_SOCKET_IFNAME`.
+- **Spark-to-Spark traffic stays off NetBird.** The model's
+  tensor-parallel traffic must use the direct ConnectX link (RDMA over
+  RoCE). The recipe detects the link and sets `NCCL_SOCKET_IFNAME` and the
+  RDMA devices itself; `crucible doctor` checks it never picks the NetBird
+  interface.
 - Connections go **outbound from clients to smithy**. Smithy never dials
   into a laptop, so laptops can move between networks.
 
@@ -308,11 +310,11 @@ Everything runs as one Docker Compose stack.
 | Component | Choice | Purpose |
 |---|---|---|
 | Anthropic pass-through | Custom, small (`smithy-gw`) | Forwards Claude Code traffic to `api.anthropic.com` unchanged, including the user's own auth header. Copies the response stream to record usage and tokens/s. Strips auth headers from anything stored. |
-| OpenAI-format gateway | LiteLLM proxy | Routes Hermes and `claude-spark` traffic to vLLM on the Sparks. Virtual keys per agent and machine. Also exposes an Anthropic-format endpoint for `claude-spark`. |
+| OpenAI-format gateway | LiteLLM proxy | The long-term compatibility layer between harnesses and models: routes Hermes and `claude-spark` traffic to the model servers on the Sparks (and any future model or provider). Virtual keys per agent and machine. Also exposes an Anthropic-format endpoint for `claude-spark`. |
 | MCP gateway | To decide (LiteLLM's MCP gateway or a dedicated one) | One entry point that logs every MCP call and can hold write actions for approval |
 | MCP servers | GitHub, SearXNG + search, fetch, Playwright (optional) | Tools for agents that need the web and GitHub. stdio-only servers are wrapped to serve HTTP. |
 | Telemetry | OpenTelemetry Collector | Receives OTLP from crucible services and fans it out |
-| Metrics | Prometheus | Scrapes the Sparks' exporters and vLLM `/metrics`. Receives pushed metrics from laptops. |
+| Metrics | Prometheus | Scrapes the Sparks' exporters, and model-server metrics where an engine has them (the TensorFold recipe has none; tokens/s comes from the gateway). Receives pushed metrics from laptops. |
 | Traces and payloads | Arize Phoenix (lighter) or Langfuse (heavier) | Inputs and outputs per call, grouped by session |
 | Event API and relay | Custom (`smithy-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
 | Database | PostgreSQL | crucible's events, calls and metadata, and LiteLLM's keys and spend, in separate databases in one container |
@@ -402,11 +404,62 @@ Interactive sign-ins expire, and Claude Code warns a few days ahead
 `claude-spark` jobs, should use a long-lived token from
 `claude setup-token` rather than the interactive sign-in.
 
-### 3.2 DeepSeek tool calling
+### 3.2 Model servers and the DeepSeek recipe
 
-For DeepSeek to use MCP tools, vLLM must start with tool calling enabled
-(`--enable-auto-tool-choice` and the DeepSeek tool-call parser). Check
-this against the current recipe.
+**What runs on the Sparks today** (from the recipe the owner uses,
+github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks; defaults, to be
+confirmed against the running setup):
+
+| | |
+|---|---|
+| Engine | TensorFold native (Zig), built from a pinned fork, in a locally built container on NVIDIA's PyTorch image. Not vLLM. |
+| Model | DeepSeek-V4.1-Flash-1017, EXL3 quantization at 2.9 bits per weight; about 98 GiB of weights per Spark |
+| Two Sparks | Tensor parallel, TP=2, one rank per Spark, over ConnectX with RDMA (RoCE) |
+| API | OpenAI-compatible on port 8888 (`/v1/models`, `/v1/chat/completions`), model name `DeepSeek-V4.1-Flash-1017`. The credits mention an Anthropic frontend; unconfirmed. |
+| Tool calling and thinking | Tool calling supported without extra flags; thinking on by default |
+| Context and concurrency | 1,048,576 tokens by default (524,288 is the practical limit if the head runs other software); 4 parallel streams |
+| Memory guard | Refuses to start unless 112 GiB is free; the scripts warn a Spark can freeze if a rank takes all memory |
+| Metrics | No `/metrics` endpoint. Generation speed comes from the gateway's measurement of each response. |
+| Security | By default listens on all interfaces with no API key: anyone who can reach port 8888 can use the GPUs |
+
+**Why keep it rather than switch engines:** the quantization that makes a
+model this size fit on two Sparks (EXL3) isn't supported by the
+mainstream engines, and at 4-bit formats the model would likely exceed the
+two Sparks' combined memory (an estimate, not tested). Switching would
+mean a smaller model or more Sparks. Since the recipe already speaks the
+OpenAI-compatible API and LiteLLM sits in front, harnesses see it like any
+other model. The remaining differences are handled by an adapter.
+
+**Model-server adapters.** Like harness adapters, one small adapter per
+engine type declares:
+
+- health check, port and the models it serves;
+- where to read metrics, if any (for TensorFold: none, use the gateway's);
+- how to start, stop and restart it (for TensorFold: the recipe's
+  `start.sh` with the chosen settings);
+- **load, unload and status** for individual models, unused in version 1
+  but part of the interface (section 6, "Future direction: dynamic model
+  loading");
+- its key (set and rotated by crucible, below);
+- its safety checks (for TensorFold: the free-memory guard, the ConnectX
+  link, the context setting).
+
+When a node registers, its models are added to LiteLLM automatically, so a
+new engine (vLLM, SGLang, llama.cpp, Ollama) means a new adapter and no
+changes for harnesses or the map. Version 1 ships the TensorFold adapter
+only.
+
+**Key management.** crucible generates each model server's API key,
+configures LiteLLM on the hub with it, and rotates it. Nothing reaches a
+model server without a key, and the owner never handles these keys by
+hand. Agents get LiteLLM virtual keys, never model-server keys. The
+recipe's open-by-default port is closed this way, and by the NetBird rules
+in Phase B.
+
+**Running agents on a Spark is discouraged.** With about 98 GiB of
+weights per Spark and a 112 GiB free-memory guard, there is little room
+left. The client role on a Spark, especially the head, risks the engine
+failing to start or the machine freezing.
 
 ### 3.3 Security
 
@@ -442,7 +495,8 @@ this against the current recipe.
 
 1. Hermes (on a PTY hosted by crucible) calls smithy's LiteLLM route with
    its virtual key, which identifies the agent and machine.
-2. LiteLLM forwards to `spark-01:8000`. vLLM runs it across both Sparks.
+2. LiteLLM forwards to `spark-01:8888` with the model server's key. The
+   TensorFold engine runs it across both Sparks.
 3. LiteLLM records tokens and timing, and emits a span to the collector.
 4. `smithy-api` publishes `model.request` and `model.response` events. The
    map pulses the Hermes → DeepSeek spoke and updates tokens/s.
@@ -522,7 +576,9 @@ inline.
 | Network | Home LAN first; NetBird added in Phase B, before the hub moves off the home network. Every address and bind interface is a setting. |
 | Proxy placement | On smithy (central), with a launcher fallback to direct calls if smithy is down |
 | Databases | PostgreSQL on the hub; SQLite only as each client's local outbox (decided 2026-11-25) |
-| Monitoring stack | Existing tools for collection (exporters, vLLM metrics, LiteLLM, OpenTelemetry, Prometheus, Phoenix). Custom UI and glue only. |
+| Model compatibility | LiteLLM is the long-term compatibility layer between harnesses and models; model-server adapters handle engine differences. Pinned versions, upgraded deliberately. |
+| Dependency upkeep | Periodic review (about monthly) of pinned versions: LiteLLM, the model-server recipe, MCP servers, Postgres, exporters, Claude Code behavior |
+| Monitoring stack | Existing tools for collection (exporters, model-server metrics where available, LiteLLM, OpenTelemetry, Prometheus, Phoenix). Custom UI and glue only. |
 | Filesystem MCP | None. Local file work happens on the client through the harness's own tools. |
 | Crucible's role | Workbench and control plane, not a harness |
 | Chat view and resume | Both in version 1 |
@@ -547,9 +603,59 @@ To keep that cheap later, version 1 should already:
   its role name, so any machine that registers a model becomes a route.
 - Keep `doctor` checks **per capability**, so they combine automatically.
 
-Likely later steps: auto-detecting capabilities (a running vLLM, installed
+Likely later steps: auto-detecting capabilities (a running model server, installed
 harnesses), a single `crucible init` that offers whatever applies, and the
 local model route from section 1.
+
+### Future direction: dynamic model loading
+
+Later, the hub should load and unload models on the Sparks on demand as
+part of routing requests to specific models. Not in version 1, but the
+design keeps room for it.
+
+```
+ agent asks for model X ──► LiteLLM ──► crucible model manager (hub)
+                                          │ X loaded?  yes → route to it
+                                          │            no  → pick node(s), free memory
+                                          ▼                  (unload Y if needed), load X,
+                                    node adapter             hold or retry the request
+```
+
+- **Model catalog:** each node reports the models it can serve (weights on
+  disk, engine, memory needed, how many machines it spans, context size)
+  and which are loaded.
+- **Model manager on the hub:** decides what is loaded where. Pinned models
+  never unload (for example DeepSeek as the default); idle models unload
+  after a timeout; when memory is short, the least recently used unpinned
+  model is unloaded.
+- **Requests for an unloaded model** are held until it is ready when the
+  load is short, or answered "loading, retry" when it is long. Holding is
+  preferred, since harnesses handle retries poorly.
+- **Node adapters do the loading** and enforce each engine's safety rules
+  (for TensorFold, the free-memory guard). The manager never forces a load
+  a node reports as unsafe.
+- **The map** shows models as loaded, loading or unloaded, with progress
+  and which requests are waiting.
+
+Constraints on this hardware:
+
+- **Cold starts are slow:** about 196 GiB of weights across two Sparks
+  likely takes minutes (to be measured). Large models stay pinned; dynamic
+  loading suits smaller or rarely used ones.
+- **Multi-machine models are one unit:** DeepSeek spans both Sparks, so
+  loading anything else on either means unloading DeepSeek entirely.
+- **Unified memory, thin margins:** account conservatively, and wait for an
+  unload to free memory fully before starting a load.
+
+Prior art: llama-swap (a proxy that starts and stops model servers per
+request) as a reference or a node-side component; Ollama, which loads on
+demand itself, so its adapter mostly reports state. LiteLLM routes but
+doesn't load models.
+
+Version 1 already prepares for this: the adapter interface includes load,
+unload and status; the machine registry records each model with a state
+(available, loading, loaded, unloading) and its memory needs; and all
+model traffic goes through the hub.
 
 ## 7. Open questions
 
@@ -557,7 +663,10 @@ local model route from section 1.
 - [ ] Phoenix or Langfuse? (Phoenix is preferred on the VPS for its footprint.)
 - [ ] Which MCP gateway?
 - [ ] What event or hook output does Hermes expose?
-- [ ] vLLM tool-calling flags in the DeepSeek recipe
+- [x] Which engine runs DeepSeek? TensorFold native, not vLLM (section 3.2).
+- [ ] Does the recipe's Anthropic frontend serve `/v1/messages`? (Would let `claude-spark` skip translation; LiteLLM stays either way.)
+- [ ] Does TensorFold expose any usage or queue metrics beyond the API responses?
+- [ ] How long does loading DeepSeek take on the Sparks? (Matters for dynamic loading.)
 - [ ] Does NVIDIA's DCGM exporter support GB10? (Only matters if the richer DCGM metrics are wanted; the default is the light `nvidia-smi` exporter.)
 - [x] Parent and child linking: no custom headers needed; the child inherits `CRUCIBLE_SESSION_ID` and its hooks report the link, and the gateway uses `X-Claude-Code-Session-Id` (section 2, "Child sessions").
 - [x] Does Claude Code's Bash tool shell pick up user aliases? Documented: yes, from what sourcing the rc file non-interactively defines. On the owner's laptop: none, because of the `~/.bashrc` guard (verified 2026-11-25). Doesn't affect the design: crucible's aliases are interactive-only (section 2, "Shell aliases").
