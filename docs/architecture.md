@@ -108,7 +108,8 @@ Responsibilities:
    (PTY) and keep it alive after terminal windows close. Shell aliases make
    this transparent: `alias claude='crucible run claude'`. The local
    terminal and the web UI can attach to the same session and both can
-   type. The session is sized to whichever view last typed.
+   type. With several views attached, the session takes the smallest of
+   their sizes.
 2. **Relay terminals to the hub** so the UI can show and drive them from
    any device.
 3. **Collect events**: receive hook events on a local socket and OTLP
@@ -160,9 +161,27 @@ Details:
 
 - **Names** are the harness plus the folder, numbered if needed
   (`claude`, `claude-2`).
-- **Sizing:** a full-screen program draws for one size at a time. With two
-  views attached, the session takes the size of whichever view last typed,
-  as tmux does. Switching views causes a redraw.
+- **Sizing:** a program draws for one size at a time, and without a
+  terminal emulator in the holder every view gets the same bytes. So with
+  several views attached, the session takes the smallest width and the
+  smallest height among them (tmux's classic behaviour): output drawn for
+  the smaller view also displays correctly in a larger one, with empty
+  space around it. When the small view leaves, the session grows back.
+  Owner-chosen 2026-11-26 after "whichever view last typed" garbled the
+  other, differently sized terminal. Worth revisiting once there is an
+  emulator, and before a phone view can shrink a desktop session.
+  A view taller than the shared height gets a scroll region limited to
+  the shared rows, and the rows below it are cleared. Claude Code's full
+  redraw only erases the rows it draws for, so without this, old frames
+  stayed visible below them. When a taller view attaches, its screen is
+  first pushed into its own scrollback. If the harness resets the scroll
+  region, the holder rewrites that reset for taller views. Detach, a lost
+  connection and normal exit all reset the region.
+  Known limit (owner-tested 2026-11-29): resizing or snapping windows of
+  different sizes next to each other can still leave a ghost frame.
+  `Ctrl+L` doesn't clear it, but resizing again does. The cause hasn't
+  been found; it may be a size change that Claude only partly redraws, or
+  the compositor. Owner decision: accept this until the M5 emulator.
 - **Terminal capabilities:** the attached terminal's type is passed
   through, so features like Kitty graphics work. While a less capable view
   (the browser) is driving, the harness gets the lesser capability set.
@@ -173,8 +192,110 @@ Details:
   never conflicts with a multiplexer's prefix key.
 - **Escape hatch:** `command claude` (or `\claude`) runs the real binary
   without crucible.
-- **Detach without closing the window:** not in version 1. If wanted
-  later, an SSH-style sequence (Enter, then `~.`).
+- **Detach without closing the window:** press `Ctrl+]` (as in telnet).
+  The terminal is reset, crucible prints how to reattach, and the harness
+  keeps running. The harness never receives `Ctrl+]` while attached (shells
+  don't use it; Claude Code isn't known to, not yet verified). Inside a bracketed paste it isn't
+  interpreted. (Moved into M1 at the owner's request, 2026-11-25, to make
+  testing practical. `Ctrl+.` isn't possible: most terminals can't send it.)
+
+### How sessions are held (M1 design, decided 2026-11-25)
+
+Each hosted session has its own small **holder** process (`crucible
+session-host`, hidden from help), like `dtach` or `abduco`, rather than one
+server process holding every PTY like tmux. The holder owns the PTY, the
+harness, the replay buffer and one Unix socket. The service only starts
+holders and names sessions. So:
+
+- **Killing or restarting the service never kills a harness**, and a holder
+  crash affects only its own session. The service starts holders in their
+  own session (`setsid`); the systemd user unit uses `KillMode=process` and
+  the launchd job `AbandonProcessGroup`, so stopping the service leaves
+  holders running.
+- **`crucible ls` and `crucible attach` work without the service**: they
+  read the runtime folder directly.
+- **Runtime folder:** `$XDG_RUNTIME_DIR/crucible/` on Linux (or
+  `/tmp/crucible-<uid>/` if `XDG_RUNTIME_DIR` is unset),
+  `$TMPDIR/crucible-<uid>/` on macOS, mode `0700` and checked to be owned by
+  the user before use. If the folder is unusable (for example another user
+  created `/tmp/crucible-<uid>` first), `crucible run` runs the harness
+  directly, unhosted, as when the service is down. It holds `service.sock`, and per session
+  `sessions/<id>.sock` (mode `0600`) plus `sessions/<id>.json` (name,
+  command, folder, start time, holder PID). Both sockets also check the
+  connecting process's user ID and refuse any other user.
+- **`crucible run <harness> [args]`**, when interactive, sends the command,
+  folder, environment and terminal size to the service, which starts a
+  holder; then it attaches. If the service isn't running, it prints one
+  line to stderr and runs the harness directly, unhosted, rather than
+  failing.
+- **Attaching** switches the terminal to raw mode and passes bytes both
+  ways in small framed messages (output, input, resize, exit). The holder
+  remembers each view's size and sets the PTY to the smallest width and
+  height among the attached views. Which view typed last only decides
+  whose terminal reports reach the harness and which view applies
+  back-pressure.
+- **Start:** for `crucible run`, the holder starts the harness only when
+  the terminal has attached, at that terminal's size, so even a harness that
+  exits at once (a bad flag, `--version`) delivers its output and exit code.
+- **Replay:** the holder keeps the most recent output (default 4 MiB,
+  trimmed to a line start). On attach it first re-applies the terminal modes
+  the harness last set (mouse, focus, bracketed paste, cursor, alternate
+  screen), then sends the recent output with terminal queries removed (so
+  the new terminal doesn't answer stale questions into the harness's input)
+  and with side effects removed (clipboard writes, notifications, bells).
+  Then it nudges the harness to redraw by briefly narrowing the PTY by one
+  column, because Node-based harnesses only redraw when the size actually
+  changes, and Claude Code only redraws cleanly from scratch when the width
+  changes (a height-only nudge left a ghost prompt box in a larger second
+  terminal; owner-confirmed 2026-11-26).
+  Raw replay can still leave a half-drawn screen until that redraw; a
+  terminal emulator inside the holder (as tmux has) is planned for M5,
+  after the web UI (owner decision 2026-11-27).
+- **Slow views:** like a real terminal, the view that last typed slows the
+  harness down instead of losing output: when it is more than 1 MiB behind,
+  the holder stops reading the PTY (so the harness waits on its writes)
+  until the view catches up. A view that makes no progress for 10 s is
+  disconnected and the harness carries on. Other views never slow the
+  harness; one that falls more than 8 MiB behind (or the replay size, if
+  larger) is disconnected. A disconnected terminal is reset and told whether
+  the session is still running and how to reattach.
+- **Start failures:** if the harness can't be started (not found, not
+  executable, bad interpreter), the terminal gets the reason and the usual
+  shell exit code (127 or 126). Any failure before the harness starts
+  (service, runtime folder, socket path, arguments or environment that
+  aren't valid UTF-8) makes `crucible run` print one line and run the
+  harness directly.
+- **Exit:** when the harness exits, the holder collects leftover output for
+  at most about 2 seconds (a background process that keeps writing to the
+  terminal can't hold the session open), removes the session's metadata so
+  `ls` stops listing it and its name is free again, flushes what each view
+  still has queued (for as long as that view keeps reading), sends the exit
+  code (each view exits with it, so `crucible run` returns the harness's
+  code), and finally removes its socket.
+- **Terminal modes after a reattach:** the holder re-applies the kitty
+  keyboard flags with a single push. If a harness pushed several levels
+  before the reattach, its later pops can go below what the terminal had
+  before the session; Claude Code's use of these flags is not yet checked.
+- Every hosted harness gets `CRUCIBLE_SESSION_ID` in its environment
+  ("Child sessions" below).
+- **What the harness inherits:** the environment, folder and umask come
+  from the terminal that ran `crucible run`. Resource limits, the cgroup and
+  the systemd or launchd context come from the service, so they can differ
+  from a harness started directly.
+- **Logout (Linux):** holders live in the user's systemd manager. Unless
+  lingering is enabled (`loginctl enable-linger`), logging out of the last
+  session stops that manager and ends every hosted session.
+  `crucible init client` should offer to enable it.
+- **Who can reach the sockets:** the `0700` folder, `0600` sockets and the
+  peer user-ID check keep other users out. Any process running as the same
+  user can still start a command through `service.sock` or type into a
+  session through its socket. That includes a sandboxed tool process if
+  its sandbox allows Unix sockets. This is the same trust level as the
+  user's own shell. It is on the list for the security review (plan.md,
+  M10).
+- M1 ships the systemd and launchd unit files and the alias block as
+  library code with tests; `crucible init client` installs them in its
+  milestone. Until then they can be installed by hand for testing.
 
 ### Child sessions (`claude -p` launched by a harness)
 
@@ -212,7 +333,10 @@ is just a normal hosted session.
 **`crucible run` is safe in non-interactive contexts.** If it is invoked
 without a terminal on input or output, or with `-p` for Claude (for
 example from a script), it skips hosting and runs the program directly,
-passing input, output and the exit code through unchanged.
+passing input, output and the exit code through unchanged. One known
+difference: signals the caller had set to "ignore" (for example `nohup`'s
+SIGHUP) may reach the harness reset to their defaults, because the Go
+runtime installs its own handlers before handing over.
 
 ### Shell aliases
 

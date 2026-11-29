@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -23,7 +24,14 @@ func NewRootCommand(out, errOut io.Writer) *cobra.Command {
 	root.SetErr(errOut)
 	root.SetVersionTemplate("{{.Version}}\n")
 	root.CompletionOptions.DisableDefaultCmd = true
-	root.AddCommand(newVersionCommand(out))
+	root.AddCommand(
+		newVersionCommand(out),
+		newRunCommand(errOut),
+		newAttachCommand(errOut),
+		newLsCommand(out),
+		newServiceCommand(errOut),
+		newSessionHostCommand(),
+	)
 	return root
 }
 
@@ -32,6 +40,10 @@ func Execute(args []string, out, errOut io.Writer) int {
 	cmd := NewRootCommand(out, errOut)
 	cmd.SetArgs(args)
 	if err := cmd.Execute(); err != nil {
+		var exitErr *ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.Code
+		}
 		_, _ = fmt.Fprintf(errOut, "crucible: %v\n", err)
 		return 1
 	}

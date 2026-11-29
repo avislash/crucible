@@ -1,6 +1,6 @@
 # Crucible: build plan
 
-Status: draft for review · last updated 2026-11-25 (M0: toolchain pinning, branch protection, `claude-spark` credential)
+Status: draft for review · last updated 2026-11-25 (M0 done and released as `v0.0.0`; M1 done, pending release; releases start at `v0.0.0` and each milestone bumps the minor version, so M1 is `v0.1.0`)
 
 This is the plan for building crucible version 1. The design it implements
 is in [architecture.md](architecture.md) (how it works) and
@@ -71,7 +71,7 @@ architecture.md section 6, "Future direction: Phoenix").
 Each milestone lists what it delivers, what it depends on, and when it's
 done. Milestones 1 and 2 are useful on the laptop before any hub exists.
 
-### M0. Repository and pipeline
+### M0. Repository and pipeline (done 2026-11-25, released as `v0.0.0`)
 
 Delivers: Go module (Go 1.27.4, pinned by the `go 1.27.4` line in `go.mod`
 and in CI; a separate `toolchain go1.27.4` line isn't possible, because Go
@@ -80,34 +80,48 @@ tests and lint, GoReleaser producing binaries for all four platforms,
 `main` branch (set up by the owner; no branch protection needed, owner's decision 2026-11-25).
 
 Done when:
-- [ ] A tag produces downloadable binaries for Linux x86-64/ARM64 and macOS.
-- [ ] The Linux ARM64 binary runs on a Spark (`crucible version`).
-- [ ] CI fails on a failing test.
+- [x] A tag produces downloadable binaries for Linux x86-64/ARM64 and macOS (`v0.0.0`: 4 archives plus `checksums.txt`; Linux x86-64 binary checksum-verified and run).
+- [x] The Linux ARM64 binary runs on a Spark (`crucible version`; checked by the owner).
+- [x] CI fails on a failing test (accepted without a GitHub run by the owner's decision; CI's test step fails when `go test` exits non-zero, and a failing test was shown to exit 1 locally).
 
-### M1. Hosted sessions, local only
+### M1. Hosted sessions, local only (done 2026-11-25, pending release as `v0.1.0`)
 
 Delivers: the local service (user-level systemd unit on Linux, launchd on
 macOS); `crucible run`, `crucible attach`, `crucible ls`; replay buffer;
-sizing; non-interactive pass-through; the interactive-only alias block
+sizing; detaching with `Ctrl+]` (moved from "Not in version 1", owner's decision 2026-11-25);
+non-interactive pass-through; the interactive-only alias block
 (architecture.md section 2, "What hosting looks like", "Shell aliases").
 
 Depends on: M0.
 
 Done when:
-- [ ] `claude` (aliased) looks and behaves the same as the real binary in
+- [x] `claude` (aliased) looks and behaves the same as the real binary in
       Ghostty, GNOME Terminal and inside tmux: colors, mouse, scrollback,
-      copy and paste, resizing.
-- [ ] Closing the window leaves Claude running; `crucible attach`
-      restores the screen with recent output.
-- [ ] Two terminals attached to one session can both type; the session
-      takes the size of the last one used.
-- [ ] `crucible run` with no terminal (piped, or `claude -p`) behaves
-      byte-for-byte like the real binary, including the exit code.
-- [ ] Claude Code's Bash tool still sees no aliases (`alias` prints
-      nothing), confirming the block doesn't leak.
-- [ ] `command claude` bypasses crucible.
-- [ ] Killing the service doesn't kill running harnesses, or, if that
-      can't be guaranteed, the limitation is documented.
+      copy and paste, resizing. (Owner's manual test, 2026-11-25. Like plain
+      `claude`, it draws inline: no screen clear on start or detach, by the
+      owner's choice.)
+- [x] Closing the window leaves Claude running; `crucible attach`
+      restores the screen with recent output. (Owner's manual test; also
+      `Ctrl+]` detaches without closing the window.)
+- [x] Two terminals attached to one session can both type; the session
+      takes the size of the last one used. (Owner's manual test, after a fix:
+      terminals' automatic answers to queries no longer count as typing.)
+- [x] `crucible run` with no terminal (piped, or `claude -p`) behaves
+      byte-for-byte like the real binary, including the exit code. (Automated:
+      the process is replaced by the harness via exec; tested with a shell
+      command's stdout, stderr and exit code. Real `claude -p` not run by hand.)
+- [x] Claude Code's Bash tool still sees no aliases (`alias` prints
+      nothing), confirming the block doesn't leak. (The generated block,
+      sourced from a temp file: no aliases non-interactively, the alias
+      interactively; the Bash tool's shell has none. Not installed in
+      `~/.bashrc`, by the owner's choice.)
+- [x] `command claude` bypasses crucible. (Checked in an interactive bash
+      with the alias set.)
+- [x] Killing the service doesn't kill running harnesses, or, if that
+      can't be guaranteed, the limitation is documented. (Automated: SIGKILL
+      of the service, sessions keep running and can be attached. Under the
+      systemd unit: deferred to `crucible init client`, which installs it.
+      Logout without lingering ends sessions: documented.)
 
 ### M2. Hooks and local events
 
@@ -219,6 +233,33 @@ Done when:
       it exits.
 - [ ] Smooth with 3 agents and 20 events per second on the laptop.
 
+Also in M5 (owner-placed 2026-11-27, after the web UI exists): a terminal
+emulator inside each session holder, so it keeps its own copy of the screen
+and redraws it for each view at that view's size, as tmux does. This
+replaces raw replay plus the redraw nudge and removes M1's known limits:
+odd history after attaching at a new width, the scroll-region workaround
+for taller views, and the ghost frame that can remain after resizing or
+snapping windows of different sizes. It also lets views of different sizes
+(desktop and browser) each see a correct screen; revisit "smallest size
+wins" then.
+- [ ] Attaching from a different-size terminal shows a clean screen with no
+      `Ctrl+L`, and two views of different sizes (including a short split
+      pane, and while resizing or snapping either window) never show ghost
+      frames.
+
+Also in M5, after the emulator (owner-requested 2026-11-29): a status row
+at the bottom of every attached view saying how many views are attached
+(terminals and browsers), so nobody can watch a session unnoticed. The
+emulator makes this possible: the holder draws the row itself and gives
+the harness one row less. Without the emulator, the row would fight the
+harness's own drawing.
+- [ ] Every view of a session shows the current number of attached views,
+      and it updates within a second when one attaches or leaves.
+- [ ] When a new view attaches, the views already attached are told so
+      visibly (not only by the number changing).
+- [ ] The web UI shows the same count for each session.
+- [ ] The row never overlaps the harness's output, at any view size.
+
 ### M6. Hardware and Sparks
 
 Delivers: Prometheus and the exporters in the hub stack; the light
@@ -304,10 +345,12 @@ Done when:
 
 Delivers: the full `crucible doctor` (all checks per capability,
 `--fix` with confirmation, exit codes); `crucible uninstall`; NetBird
-binding; `crucible server backup` and `restore`; `crucible config set
+binding; a configurable detach key (M1 hard-codes `Ctrl+]`; owner's request 2026-11-25); a phone layout for the UI (one panel at a time, chat view first, a key bar for the terminal; owner's decision
+2026-11-25 to do it here rather than in M4); `crucible server backup` and `restore`; `crucible config set
 server`; a **security review by Mythos 5.2 before the move**, covering the
 gateway (it sees the sign-in token), the terminal relay (it can type into
-shells), pairing and machine tokens, payload encryption and redaction, and
+shells), the local service and session sockets (any same-user process can use them;
+architecture.md section 2), pairing and machine tokens, payload encryption and redaction, and
 the NetBird access rules; then the move to the VPS.
 
 Depends on: everything above.
@@ -364,5 +407,4 @@ These apply to every milestone; each pull request is checked against them.
 - Dynamic model loading and unloading (architecture.md section 6); the
   adapter interface and model registry are ready for it.
 - Model-server adapters other than TensorFold.
-- Detaching without closing the window.
 - Windows support.
