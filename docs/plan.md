@@ -125,8 +125,10 @@ Done when:
 
 ### M2. Hooks and local events
 
-Delivers: `crucible hook` for Claude Code's SessionStart,
-UserPromptSubmit, PreToolUse, PostToolUse, SubagentStop and Stop; the
+Delivers: `crucible hook` for Claude Code's SessionStart, SessionEnd,
+UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure,
+SubagentStart, SubagentStop and Stop (design: architecture.md section 2,
+"How events are collected"); `crucible hooks install/remove`; the
 event format with schema validation; `CRUCIBLE_SESSION_ID` set on hosted
 sessions; child-session detection; the client outbox; and
 `crucible events --follow` for watching events in a terminal.
@@ -386,6 +388,58 @@ These apply to every milestone; each pull request is checked against them.
   LiteLLM, the model-server recipe, MCP servers, Postgres, exporters and
   Go modules, plus any change in Claude Code's traffic. Upgrade
   deliberately, one at a time, with the relevant checks rerun.
+
+## Known issues backlog
+
+Found but deferred by the owner (2026-11-29) as not blocking. To be fixed
+before version 1 ships, at the latest with the M10 polish. Each fix needs
+a test that fails without it.
+
+**Terminal sizing and scroll region (M1; from Mythos review #8 of F14 and
+F15):**
+- [ ] A taller view that resizes but stays taller loses its scroll region
+      for good. Terminals drop the region on resize, and the holder
+      doesn't re-send it. Probably the cause of the owner's remaining
+      resize-and-snap ghost (not confirmed). Fix: re-send the region and
+      the clear below on every resize of a view that is still taller.
+- [ ] Holder sequences can land inside one of the harness's sequences or
+      characters. Example: tall view 40 rows, short view 20; output
+      `ESC[38;5;`, the short view leaves, then `196mRED` prints as text.
+      The same happens with a split UTF-8 character, and when a view
+      becomes taller. Fix: scan every view's output all the time, and
+      insert holder sequences only between the harness's sequences.
+- [ ] Harness sequences that drop or widen the region slip through:
+      - `ESC c` (full reset) and `CSI ! p` (soft reset): re-send the region
+        after them;
+      - `CSI 1;24;5 r` with three parameters, and a CSI with a control
+        character inside: rewrite these too;
+      - `CSI 30;40 r` with 20 shared rows becomes invalid: clamp the top
+        value as well.
+- [ ] The holder's `ESC 7`/`ESC 8` overwrite the terminal's single
+      saved-cursor slot. If the harness has its own save open at that
+      moment, its restore goes to the wrong place.
+- [ ] No full redraw when the shared size grows in height only (the
+      smallest view gets taller). Nudge on any change of the shared size.
+- [ ] An attach can be dropped silently when the replay buffer is full and
+      the view is very tall: the added scrollback newlines and rewrites
+      push it over the pending limit. Cap the newlines and leave room.
+- [ ] macOS: the non-blocking PTY master is registered with kqueue, which
+      creack/pty avoids on purpose (creack/pty#52 and #53, golang/go#22099).
+      If kqueue accepts it but never fires, the session shows no output.
+      Fix before macOS is used: keep the blocking master on darwin. That
+      loses only the 2-second bound on exit there.
+- [ ] Tests:
+      - ten plausible regressions pass the current tests, including a
+        clear-below off by one row, the missing `ESC 8` after setting the
+        region, a dropped re-apply after a nudge, and the EAGAIN retry
+        removed;
+      - add tests that pin literal bytes;
+      - session tests fail when `TMPDIR` is a long path (as on macOS),
+        because socket paths get too long; they should use a short
+        runtime folder and report the host's real error.
+- [ ] Check once in each terminal the owner uses (Windows Terminal in
+      particular) that scrollback is kept under a scroll region, and that
+      the region survives the alternate screen.
 
 ## Open questions that block milestones
 

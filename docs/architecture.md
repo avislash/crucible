@@ -176,12 +176,18 @@ Details:
   stayed visible below them. When a taller view attaches, its screen is
   first pushed into its own scrollback. If the harness resets the scroll
   region, the holder rewrites that reset for taller views. Detach, a lost
-  connection and normal exit all reset the region.
+  connection and normal exit all reset the region. If the attach client is
+  killed outright (SIGKILL, a crash), it can't send that reset, and the
+  shell keeps the shortened scroll region until the terminal is reset
+  (`reset`). Normal exit sends the full terminal reset, as detach does, so
+  anything typed while the harness is exiting is discarded.
   Known limit (owner-tested 2026-11-29): resizing or snapping windows of
   different sizes next to each other can still leave a ghost frame.
-  `Ctrl+L` doesn't clear it, but resizing again does. The cause hasn't
-  been found; it may be a size change that Claude only partly redraws, or
-  the compositor. Owner decision: accept this until the M5 emulator.
+  `Ctrl+L` doesn't clear it, but resizing again does. The cause isn't
+  confirmed. A review later found that a taller view loses its scroll
+  region when it is resized, which is the likely cause. That fix and
+  related ones are in plan.md, "Known issues backlog"; the M5 emulator
+  removes the whole class.
 - **Terminal capabilities:** the attached terminal's type is passed
   through, so features like Kitty graphics work. While a less capable view
   (the browser) is driving, the harness gets the lesser capability set.
@@ -387,7 +393,7 @@ The non-interactive pass-through in `crucible run` remains as a safety net.
 |---|---|---|---|
 | 1 | Terminal | The harness runs on a PTY owned by the service | Live screen and input. Works for any harness. |
 | 2 | Environment at launch | `CRUCIBLE_SESSION_ID`, gateway base URL, a session header, OTLP endpoint | Routing and attribution with no harness changes. Child processes inherit the session ID. |
-| 3 | Hooks | Claude Code settings call `crucible hook` on SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, SubagentStop, Stop | Every command and tool call with its inputs and outputs |
+| 3 | Hooks | Claude Code settings call `crucible hook` on session, prompt, tool, subagent and stop events (section "How events are collected") | Every command and tool call with its inputs and outputs |
 | 4 | Telemetry | Claude Code's OpenTelemetry export → local OTLP receiver | Tokens, cost estimates, context size, session metrics |
 | 5 | Model calls | Harness → hub gateway directly, tagged with the session header | Request and response bodies, tokens/s, attribution |
 | 6 | Session files | Read the harness's saved sessions | Resume list, backfill for the chat view |
@@ -399,6 +405,99 @@ Integration rules:
   failing closed (deny).
 - **Stay fast.** Hooks send the event and return within a few
   milliseconds. Only approval hooks wait.
+
+### How events are collected (M2 design, decided 2026-11-29)
+
+Claude Code's hook contract (from the hooks reference,
+code.claude.com/docs/en/hooks, read 2026-11-29; exact field names are to
+be confirmed against a real capture during M2):
+
+- Every event delivers JSON on stdin with `session_id`, `transcript_path`,
+  `cwd` and `hook_event_name`, plus event-specific fields.
+- `PostToolUse` fires only when a tool succeeds and includes
+  `duration_ms`. A failed or interrupted tool fires `PostToolUseFailure`
+  instead, with `error` and `is_interrupt`.
+- Plain stdout from `SessionStart` and `UserPromptSubmit` hooks is added to
+  Claude's context, and exit code 2 blocks an action. A hook process
+  inherits Claude Code's environment, minus `OTEL_*`. Hooks also fire in
+  `claude -p`. The default timeout is 600 s.
+
+So:
+
+- **Events hooked:** SessionStart, SessionEnd, UserPromptSubmit,
+  PreToolUse, PostToolUse, PostToolUseFailure, SubagentStart,
+  SubagentStop and Stop.
+- **The hook is a pure observer.** `crucible hook` reads stdin, sends it to
+  the service and exits 0. It never writes to stdout or stderr, whatever
+  happens. If the service isn't there, or anything fails, it still exits
+  0 within 50 ms. The installed hook entries set a 5 s timeout, so a stuck
+  hook can't hold Claude Code for 10 minutes.
+- **The hook stays tiny; the service does the work.** The hook sends the
+  raw hook JSON together with `CRUCIBLE_SESSION_ID` (if set), its
+  ancestor process IDs, and the time it ran. It sends these over its own
+  socket, `events.sock`, next to `service.sock` (same folder, same 0600
+  and peer-UID rules). The service acknowledges once the event is queued.
+  The service turns it into an event (section 5) through the Claude Code
+  adapter, validates it and queues it.
+- **Which session an event belongs to:**
+  - The process that ran the hook is the first ancestor that isn't a
+    shell. If that is the hosted session's harness process (`harness_pid`
+    in the session's metadata), the event belongs to the hosted session,
+    `cs_<crucible id>`.
+  - Otherwise, when `CRUCIBLE_SESSION_ID` is set, the event comes from a
+    child launched inside it (such as `claude -p`). It gets the session
+    `cc_<claude session id>`, with the hosted session as its
+    `parent_session`.
+  - Claude sessions not started through crucible get `cc_<claude session
+    id>` and no parent.
+  - The Claude session ID is always kept in `data`, so `/clear` (a new
+    Claude ID in the same hosted session) stays traceable.
+  - Known limit: a child of a child is linked to the hosted session, not
+    to its direct parent, because the inherited variable only names the
+    hosted session.
+- **Event mapping:**
+
+  | Hook | Event kind |
+  |---|---|
+  | SessionStart, SessionEnd | `session.start`, `session.end` |
+  | UserPromptSubmit | `prompt` |
+  | PreToolUse | `tool.start` |
+  | PostToolUse, PostToolUseFailure | `tool.end` (a failure carries `error`) |
+  | SubagentStart, SubagentStop | `subagent.start`, `subagent.end` |
+  | Stop | `turn.end` |
+
+  Start and end are matched by `tool_use_id`.
+- **Redaction** happens in the service, before anything is stored. Strings
+  that look like secrets (Anthropic and other API keys, `Bearer` values,
+  private-key blocks, GitHub and AWS tokens) are replaced with
+  `[redacted:<kind>]`. Everything else, such as prompts and tool output, is
+  kept: showing it is the point. The outbox is therefore as private as the
+  transcripts Claude Code already keeps under `~/.claude`.
+- **The outbox** is one SQLite file,
+  `$XDG_STATE_HOME/crucible/outbox.db` (default `~/.local/state/crucible`;
+  `~/Library/Application Support/crucible` on macOS). It is mode 0600 in a
+  0700 folder and runs in write-ahead-log mode.
+  - The service commits queued events in one transaction about every
+    50 ms. An event is acknowledged to the hook when it is queued, so a
+    service crash can lose at most the last batch.
+  - Payloads over 64 KiB are compressed and stored apart from the event.
+    Anything over 5 MB is cut, and the event records the original size.
+  - Caps are 1 GB and 7 days. Past a cap the oldest events are dropped and
+    a `gap` event records how many and over what time range.
+  - The hub doesn't exist until M3. The forwarder sends events in order
+    to a configured hub address and deletes them once the hub confirms
+    them, retrying with backoff while the hub is unreachable. With no hub
+    configured, events stay until the caps remove them. Delivery is
+    at-least-once, so the hub must ignore event IDs it has already seen
+    (M3).
+- **`crucible events`** prints recent events from the outbox.
+  `crucible events --follow` streams new ones live from the service, one
+  line each, or one JSON object per line with `--json`.
+- **`crucible hooks install` / `remove`** edit Claude Code's user settings
+  (`~/.claude/settings.json`, or the file given with `--file`), showing a
+  preview and keeping a backup, like the alias block (M1). Remove takes
+  out only crucible's entries. If the file wasn't changed in between, it
+  comes back byte for byte.
 
 ### Adapters
 
@@ -708,6 +807,9 @@ event, versioned:
 | `prompt` | hook | user text (redacted) |
 | `tool.intent` | gateway (streamed `tool_use`) | tool, partial or final input; turns into `tool.start` when the hook fires |
 | `tool.start` / `tool.end` | hook, MCP gateway | tool, input, output, exit code, duration, error |
+| `subagent.start` / `subagent.end` | hook | agent ID and type, last message |
+| `turn.end` | hook | last assistant message |
+| `gap` | outbox | number of events dropped, time range |
 | `model.request` / `model.response` | gateway | model, request class (`turn`/`title`/`quota`/`other`), tokens in/out/cache write/cache read/thinking, context size, TTFT, tokens/s, stop reason, body reference |
 | `approval.request` / `approval.decision` | hook, MCP gateway | action, rule, decision, decided by |
 | `context` | telemetry | tokens used, window size |
