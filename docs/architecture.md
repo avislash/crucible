@@ -105,8 +105,10 @@ with services bound to localhost or the LAN interface (see
 Responsibilities:
 
 1. **Host harness sessions.** Start each harness on a pseudo-terminal
-   (PTY) and keep it alive after terminal windows close. Shell aliases make
-   this transparent: `alias claude='crucible run claude'`. The local
+   (PTY) and keep it alive after terminal windows close. crucible never
+   changes how a harness starts on the machine: a session is hosted only
+   when the user runs it through `crucible run` (directly, or through an
+   alias the user adds themselves; see "Shell aliases"). The local
    terminal and the web UI can attach to the same session and both can
    type. With several views attached, the session takes the smallest of
    their sizes.
@@ -133,7 +135,7 @@ GNOME Terminal, a tmux pane, …):
 ~/code/project $ claude
 ```
 
-The alias turns this into `crucible run claude`, which:
+With an alias the user has added themselves, this runs `crucible run claude`, which:
 
 1. asks the local service to start `claude` on a new PTY it owns, in the
    current directory and with the current environment;
@@ -299,18 +301,19 @@ holders and names sessions. So:
   its sandbox allows Unix sockets. This is the same trust level as the
   user's own shell. It is on the list for the security review (plan.md,
   M10).
-- M1 ships the systemd and launchd unit files and the alias block as
-  library code with tests; `crucible init client` installs them in its
-  milestone. Until then they can be installed by hand for testing.
+- M1 ships the systemd and launchd unit files as library code with tests;
+  `crucible init client` installs them in its milestone. M1 also has
+  library code for an alias block. Setup doesn't use it, because crucible
+  never installs aliases (owner decision, 2026-11-29).
 
 ### Child sessions (`claude -p` launched by a harness)
 
 When a hosted harness runs another harness non-interactively, for example
 Claude Code's Bash tool running `claude -p`, the child is **not** a hosted
-session and doesn't need the alias:
+session and doesn't need an alias:
 
-- crucible's own aliases are interactive-only (see "Shell aliases" below),
-  so they never reach a harness's tool shell.
+- An alias should be interactive-only (see "Shell aliases" below), so it
+  never reaches a harness's tool shell.
 - A non-interactive child's output is read by the parent as text. Putting
   it on a PTY could change its formatting and what the parent receives.
 
@@ -346,6 +349,13 @@ runtime installs its own handlers before handing over.
 
 ### Shell aliases
 
+**crucible never installs, edits or removes aliases** (owner decision,
+reaffirmed 2026-11-29). Neither setup nor `harness add` touches shell rc
+files. Each harness keeps working exactly as it does on the machine, and
+whether it runs through crucible is the user's choice: run
+`crucible run <harness>`, or add an alias yourself. The rest of this
+section is guidance for users who add an alias themselves.
+
 **Requirement:** crucible must not change what a harness's tool shell
 sees. If Claude Code's Bash tool picks up the user's aliases today, it
 keeps doing so; if it doesn't, crucible doesn't make it start.
@@ -364,11 +374,7 @@ before any alias lines or the `~/.bash_aliases` include. Alias expansion
 itself is on, and programs on `PATH` still resolve. On another machine,
 check by asking Claude Code to run `alias` with its Bash tool.
 
-**Two rules make the requirement hold either way:**
-
-1. crucible never edits the user's existing aliases, functions, or any
-   part of the rc file outside its own block.
-2. crucible's block is interactive-only:
+**If you add an alias, make it interactive-only:**
 
    ```bash
    # >>> crucible >>>
@@ -380,12 +386,12 @@ check by asking Claude Code to run `alias` with its Bash tool.
    ```
 
    A harness's tool shell is non-interactive, so it never sees these
-   aliases, whether or not it captures aliases in general. The block is
-   also appended at the end of the rc file, below any such guard. Inside Claude
-   Code, `claude -p` keeps running the real binary exactly as before.
+   aliases, whether or not it captures aliases in general. Put the block
+   at the end of the rc file, below any such guard. Inside Claude Code,
+   `claude -p` keeps running the real binary exactly as before.
 
-Each harness adapter adds or removes only its own line inside the block.
-The non-interactive pass-through in `crucible run` remains as a safety net.
+The non-interactive pass-through in `crucible run` is a safety net if an
+alias does reach a non-interactive shell.
 
 ### How a harness connects (the six channels)
 
@@ -430,15 +436,35 @@ So:
 - **The hook is a pure observer.** `crucible hook` reads stdin, sends it to
   the service and exits 0. It never writes to stdout or stderr, whatever
   happens. If the service isn't there, or anything fails, it still exits
-  0 within 50 ms. The installed hook entries set a 5 s timeout, so a stuck
-  hook can't hold Claude Code for 10 minutes.
+  0 within 50 ms (its own deadline is 25 ms). A hook that reaches its
+  deadline before sending any part of its event gets up to 5 ms more to
+  send a short "late" note on a new connection: only its start time, its
+  crucible session ID and the step it was on (stdin, ancestry, dial or
+  write), never the event itself. The service records it as a `late`
+  gap. If the service isn't there, nothing is sent. The installed hook entries
+  set a 5 s timeout, so a stuck hook can't hold Claude Code for 10
+  minutes. They also discard stdout and stderr and force exit 0
+  (`'<path>/crucible' hook >/dev/null 2>&1 || true`), because a Go
+  runtime fatal error (out of memory, thread limits) can't be caught
+  in-process, exit 2 would block the action, and stdout from some hooks
+  goes into Claude's context.
 - **The hook stays tiny; the service does the work.** The hook sends the
   raw hook JSON together with `CRUCIBLE_SESSION_ID` (if set), its
   ancestor process IDs, and the time it ran. It sends these over its own
   socket, `events.sock`, next to `service.sock` (same folder, same 0600
-  and peer-UID rules). The service acknowledges once the event is queued.
-  The service turns it into an event (section 5) through the Claude Code
-  adapter, validates it and queues it.
+  and peer-UID rules). Before sending, the hook checks that the runtime
+  folder is a real directory owned by the user with no group or other
+  access, and that the process listening on the socket runs as the same
+  user. Otherwise it sends nothing: without `XDG_RUNTIME_DIR` the folder is
+  under `/tmp`, where another user could create it first. The hook creates
+  nothing.
+- **The service acknowledges as soon as the frame is read**, so a large
+  payload doesn't hold Claude Code. One ordered worker then turns frames
+  into events (section 5) through the Claude Code adapter, in arrival
+  order: it redacts, validates, assigns IDs and queues them. Memory is
+  bounded: in-flight request bytes, each follower's buffer and the pending
+  queue all have caps. Past the queue cap, the oldest pending events are
+  dropped and a `gap` event records them.
 - **Which session an event belongs to:**
   - The process that ran the hook is the first ancestor that isn't a
     shell. If that is the hosted session's harness process (`harness_pid`
@@ -467,6 +493,30 @@ So:
   | Stop | `turn.end` |
 
   Start and end are matched by `tool_use_id`.
+- **What Claude Code's hooks show and don't show** (checked against a real
+  session, 2026-11-30):
+  - `prompt_id`, `permission_mode` and `effort` are kept on every event
+    that has them. `prompt_id` ties tool calls, stops and subagents to the
+    prompt that started the turn.
+  - Tool calls made inside a subagent carry its `agent_id` and
+    `agent_type`; calls in the main session carry neither.
+  - A `SubagentStop` with no `agent_type` is Claude Code's internal
+    helper, not a visible subagent. It becomes `subagent.end` with
+    `internal: true` and without its last message (a guess at the user's
+    next prompt). `crucible events` hides it unless `--all` is given.
+  - A background subagent's report arrives as a `UserPromptSubmit` whose
+    text starts with `<agent-message from="…">`. It becomes a `prompt`
+    with `origin: agent` and `from_agent_id`; typed prompts have
+    `origin: user`. A typed prompt that starts with the same tag would be
+    marked as an agent's too.
+  - A background task's completion notice arrives as a `UserPromptSubmit`
+    whose text starts with `<task-notification>`. It becomes a `prompt`
+    with `origin: system`, with the same caveat for a typed prompt.
+  - Some turns are invisible to hooks. Ctrl+C sends no `Stop`, so the next
+    prompt simply follows. Bash mode (`!cmd`) fires no prompt or tool
+    hooks, only a `Stop` with a `prompt_id` no prompt carried. Consumers
+    must accept a `turn.end` with no prompt before it, and a prompt with
+    no `turn.end` after it.
 - **Redaction** happens in the service, before anything is stored. Strings
   that look like secrets (Anthropic and other API keys, `Bearer` values,
   private-key blocks, GitHub and AWS tokens) are replaced with
@@ -489,21 +539,42 @@ So:
     them, retrying with backoff while the hub is unreachable. With no hub
     configured, events stay until the caps remove them. Delivery is
     at-least-once, so the hub must ignore event IDs it has already seen
-    (M3).
+    (M3). An event's ID never changes once assigned. Delivery order is
+    the order to trust: IDs usually sort the same way, but a `gap` placed
+    at a trim boundary can carry an ID that sorts out of order.
+    Requests are capped at 8 MiB and never follow redirects. A
+    single event the hub keeps rejecting (400, 413 or 422) is replaced
+    by a `gap` with reason `hub-rejected` after 5 tries, so it can't hold up
+    the rest. Other 4xx
+    replies (such as 401 or 404) mean the hub address or credentials are
+    wrong: the forwarder retries with backoff and deletes nothing. A gap
+    is never deleted, so a hub that rejects gaps holds up delivery until
+    it is fixed.
 - **`crucible events`** prints recent events from the outbox.
   `crucible events --follow` streams new ones live from the service, one
-  line each, or one JSON object per line with `--json`.
-- **`crucible hooks install` / `remove`** edit Claude Code's user settings
-  (`~/.claude/settings.json`, or the file given with `--file`), showing a
-  preview and keeping a backup, like the alias block (M1). Remove takes
-  out only crucible's entries. If the file wasn't changed in between, it
-  comes back byte for byte.
+  line each, or one JSON object per line with `--json`. Like `tail -F`,
+  it keeps going when the service stops: it says so on stderr, retries
+  (250 ms backoff doubling to 2 s), and resumes when the service is back.
+  It reports "reconnected" and resets the backoff only once a connection
+  has stayed open for 1 s, so a service that accepts and closes at once
+  cannot make it spin. Events from while it was down are not replayed;
+  read them with `crucible events`. The service holds up to 1,000 frames
+  (two publish batches) and 16 MiB for each follower; a follower that
+  falls further behind is dropped with a notice.
+- **`crucible harness add claude` / `remove claude` / `list`** (the first
+  version of the per-harness commands in setup.md) edit Claude Code's user
+  settings (`~/.claude/settings.json`, or the file given with `--file`),
+  showing a preview and keeping a backup. In M2 they add only the hooks.
+  The saved answers and backups go in `~/.config/crucible/`, the same
+  record that a re-run of `crucible init client` reads (setup.md). Remove
+  takes out only crucible's entries. If the file wasn't changed in
+  between, it comes back byte for byte. Shell files are never touched.
 
 ### Adapters
 
 Each harness gets a small adapter. Harnesses are set up independently
-(`crucible harness add/remove`), each with its own config backups, shell
-alias block and gateway key, so adding or removing one never affects
+(`crucible harness add/remove`), each with its own config backups and
+gateway key, so adding or removing one never affects
 another. An adapter declares:
 
 - the launch command;
@@ -804,12 +875,12 @@ event, versioned:
 | `kind` | Emitted by | `data` |
 |---|---|---|
 | `session.start` / `session.end` | crucible | harness, cwd, model, parent link |
-| `prompt` | hook | user text (redacted) |
+| `prompt` | hook | user text (redacted), `origin` (`user`, `agent` or `system`), `from_agent_id` for an agent's report |
 | `tool.intent` | gateway (streamed `tool_use`) | tool, partial or final input; turns into `tool.start` when the hook fires |
 | `tool.start` / `tool.end` | hook, MCP gateway | tool, input, output, exit code, duration, error |
-| `subagent.start` / `subagent.end` | hook | agent ID and type, last message |
+| `subagent.start` / `subagent.end` | hook | agent ID and type, last message, the subagent's transcript path; `internal: true` for Claude Code's helper |
 | `turn.end` | hook | last assistant message |
-| `gap` | outbox | number of events dropped, time range |
+| `gap` | outbox, service queue | number of events dropped, time range, reason (`size`, `age`, `queue`, `limit`, `write`, `rejected`, `hub-rejected`, `corrupt`, `incomplete`, `late`, `shutdown`). `hub-rejected` is a stored event the hub refused after 5 tries. `incomplete` is a hook whose frame was cut off mid-send, usually by its own 25 ms deadline. `late` is a hook that gave up before sending and sent a late note. `rejected` is a hook report the service read but could not use (malformed, failed conversion or validation, an internal error, or a cut-off report it could not identify); hook types crucible deliberately ignores are not counted. `shutdown` is a hook report read whole while the service was stopping. A hook still leaves no trace when the service is unreachable; when the whole machine stalls past the 5 ms grace so the late note can't be sent either (seen once in load tests: 3 of 23 losses during a ~150 ms stall); when it can't read its stdin, its runtime folder fails the safety check, or the peer check fails; and when its frame reached the socket whole but the service stopped or crashed before accepting it. Other gap reasons are refused by event validation. When the outbox trims, gaps per reason are merged into one; each service flush otherwise stores its own gap row. `session` is the dropped events' session when they all share one, otherwise null (also null when unknown, e.g. a refused hook was never read) |
 | `model.request` / `model.response` | gateway | model, request class (`turn`/`title`/`quota`/`other`), tokens in/out/cache write/cache read/thinking, context size, TTFT, tokens/s, stop reason, body reference |
 | `approval.request` / `approval.decision` | hook, MCP gateway | action, rule, decision, decided by |
 | `context` | telemetry | tokens used, window size |

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/avislash/crucible/internal/hook"
 	"github.com/avislash/crucible/internal/session"
 )
 
@@ -99,6 +100,7 @@ func startTestService(t *testing.T, runtimeDir string, mutate func(*Config)) *Se
 	cfg := Config{
 		RuntimeDir: runtimeDir,
 		Log:        io.Discard,
+		Machine:    "laptop",
 		HolderCommand: func() (*exec.Cmd, error) {
 			// #nosec G204 -- re-exec the test binary as a holder.
 			cmd := exec.CommandContext(context.Background(), self)
@@ -129,6 +131,7 @@ func startTestService(t *testing.T, runtimeDir string, mutate func(*Config)) *Se
 	})
 
 	waitForSocket(t, SocketPath(runtimeDir))
+	waitForSocket(t, hook.EventsSocketPath(runtimeDir))
 	return svc
 }
 

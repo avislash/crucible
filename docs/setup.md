@@ -12,7 +12,7 @@ There is one command-line tool, `crucible`, with a role per machine:
 |---|---|---|
 | Hub | `crucible init server` | Installs and configures the hub stack |
 | Each Spark | `crucible init node` | Exporters and model-server checks, using a join token from the server |
-| Each work machine | `crucible init client` | Pairing, harness adapters, aliases, background service |
+| Each work machine | `crucible init client` | Pairing, harness adapters, background service |
 | Anywhere | `crucible doctor` | Checks whichever roles this machine has |
 | Hub | `crucible node add <name>` | Prints the join command for a Spark |
 | Work machine | `crucible harness add/remove/list` | Sets up or removes one harness at a time, any time after `init client` |
@@ -200,11 +200,9 @@ crucible init client
        Point Hermes's model endpoint at the hub (key: hermes@laptop)? [Y/n]   ✓
        Tool events: using Hermes's event output   (or: gateway-only, see docs)
 
-  6/7  Shell
-       Add aliases to ~/.bashrc so sessions run under crucible?
-       (interactive shells only; Claude Code's tool shell is unaffected)
-         alias claude='crucible run claude'
-         alias hermes='crucible run hermes'                       [Y/n]
+  6/7  Service
+       (Shell files are never touched: harnesses start as they always have.
+        Run a hosted session with `crucible run claude`, or add your own alias.)
        Install the crucible service (starts at login, launchd/systemd)? [Y/n]
        Report this machine's hardware to the hub? [Y/n]
 
@@ -215,7 +213,7 @@ crucible init client
        ✓ telemetry received
        ✓ "laptop" is on the map
 
-  Done. Open a new terminal and run `claude` as usual.
+  Done. Run `crucible run claude` for a hosted session; plain `claude` works as before.
   Watch it live at http://localhost:8800
 ```
 
@@ -226,7 +224,6 @@ What it changes, for reference:
 | `~/.claude/settings.json` | Hooks; telemetry env; `ANTHROPIC_BASE_URL` (if 4c accepted) | Restored from backup |
 | `~/.claude/CLAUDE.md` | One delegation line (if 4d accepted) | Line removed |
 | Hermes config | Model base URL and key | Restored from backup |
-| Shell rc file | Aliases in a marked block that only applies to interactive shells; nothing else in the file is touched | Block removed |
 | Login items | crucible service (and `node_exporter`, if chosen) | Removed |
 | Keychain | Machine token | Deleted and revoked on the hub |
 
@@ -323,6 +320,33 @@ in the UI. The hub and the Sparks don't change.
 
 ## Adding or removing a harness
 
+#### Running `crucible init client` again (owner decision, 2026-11-29)
+
+`init client` is the one command a user needs to remember. Run it again at
+any time to add a harness, change a setting or check what is set up:
+
+- **It remembers your answers.** Each choice is saved in
+  `~/.config/crucible/` (the machine token stays in the keychain). Next
+  time, every question starts at what you chose before, so pressing Enter
+  keeps it.
+- **Done steps aren't redone.** Pairing, the service and the hub address
+  show ✓ with their current value and are skipped. You can choose to
+  change one (for example, a new hub address), and only then does that
+  step run again.
+- **Harnesses:** the ones already set up show as ticked; new ones it finds
+  show as unticked. Ticking a new one runs its setup steps. Unticking one
+  that is set up removes it, the same as `crucible harness remove`, after
+  showing exactly what will be undone and asking again.
+- **Per-harness settings** (such as routing model traffic through the hub)
+  start at your last answer. Changing one applies only that change.
+- **Nothing changes without a preview.** Before applying, it lists every
+  change the run will make, including removals, with a final yes/no. A run
+  where you change nothing changes no files.
+
+`crucible harness add/remove/list` run exactly the same steps for a single
+harness, using the same saved answers. So the two commands never disagree,
+and a user can use either.
+
 Harnesses are set up one at a time, so you can start with Claude Code and
 add Hermes, or any other harness, whenever you like. Pairing, the
 background service and the hub address are set up once by
@@ -333,8 +357,7 @@ $ crucible harness add hermes
   Hermes found (~/.hermes)
   1. Point its model endpoint at the hub (key: hermes@laptop)   [Y/n]
   2. Tool events: Hermes event output                           ✓
-  3. Alias: hermes → crucible run hermes                        [Y/n]
-  4. Test session…                                              ✓ on the map
+  3. Test session…                                              ✓ on the map
 ```
 
 | Command | What it does |
@@ -344,9 +367,9 @@ $ crucible harness add hermes
 | `crucible harness remove <name>` | Undoes only that harness's changes; the others are untouched |
 | `crucible harness add --generic <name> --cmd "<command>"` | For a harness with no adapter: hosted sessions, the terminal in the UI, and model calls through the gateway if it accepts a base URL, but no detailed tool events |
 
-Each adapter keeps its changes separate: its own line in crucible's
-interactive-only alias block, its own backups and its own gateway key. Removing one never
-affects another.
+Each adapter keeps its changes separate: its own backups and its own
+gateway key. Removing one never affects another. No adapter touches shell
+rc files.
 
 ## One machine, several roles
 
@@ -370,7 +393,7 @@ and skips anything shared.
 | Hardware exporters | Shared: installed once, one hardware card |
 | Registration with the hub | Shared: one machine identity listing both roles |
 | crucible background service | Added by client |
-| Hooks, aliases, harnesses | Added by client |
+| Hooks, harnesses | Added by client |
 | Model-server checks | Added by node |
 | `crucible doctor` | Runs the checks for every role the machine has |
 
@@ -391,7 +414,7 @@ Two things to watch:
 ## Removing a machine
 
 - On a work machine: `crucible uninstall`, which restores every backed-up
-  file and removes the service and aliases.
+  file and removes the service.
 - In the UI: Machines → laptop → Revoke, which invalidates its token and
   its gateway keys.
 
@@ -408,7 +431,7 @@ It checks every role the machine has:
 
 | Role | Checks |
 |---|---|
-| client | Background service running; hub reachable; pairing valid; per harness: hooks installed, telemetry flowing, model traffic going through the gateway (or falling back), alias active; Claude sign-in close to expiring; supported harnesses installed but not set up |
+| client | Background service running; hub reachable; pairing valid; per harness: hooks installed, telemetry flowing, model traffic going through the gateway (or falling back); Claude sign-in close to expiring; supported harnesses installed but not set up (with the command: `crucible init client` or `crucible harness add <name>`) |
 | server | Every container up; both gateway routes answering; MCP servers responding; each Spark being scraped; disk space; retention purge running; payload encryption on |
 | node | Exporters up and reachable from the hub; model server healthy and keyed; NCCL and RDMA on the ConnectX link; free-memory headroom; memory used by crucible's own components |
 | every machine | Nothing bound to a public address; in Phase B, NetBird rules match the design (for example, clients can't reach the Sparks directly) |

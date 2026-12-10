@@ -16,10 +16,20 @@ import (
 // based on and New is what Apply writes. A nil Old means the file did not
 // exist when the preview was made; an existing empty file must be represented
 // by a non-nil, empty Old ([]byte{}), not nil.
+//
+// Mode is the permission mode for a new file (Old == nil). Zero means 0644,
+// which keeps the historical behaviour for callers that do not set it. The
+// mode of an existing file is preserved and Mode is ignored.
+//
+// Delete removes Path instead of writing New. Old must be non-nil and match
+// the file's current content; a backup is made as for a write, and New is
+// ignored.
 type Change struct {
-	Path string
-	Old  []byte
-	New  []byte
+	Path   string
+	Old    []byte
+	New    []byte
+	Mode   os.FileMode
+	Delete bool
 }
 
 // maxDiffMiddle is the largest changed region, in lines on either side, for
@@ -92,8 +102,11 @@ func (c Change) Diff() string {
 // user, with no group or other permission bits, and is never modified. The
 // backup file is 0600 and its name contains the target's base name and now.
 // When c.Old is nil the file did not exist at preview time: it is created
-// with mode 0644 and the returned backup path is empty, because there is
-// nothing to back up.
+// with mode c.Mode (0644 when c.Mode is zero) and the returned backup path is
+// empty, because there is nothing to back up.
+//
+// When c.Delete is set, Apply removes the file after the same staleness check
+// and after backing up c.Old; c.New is ignored.
 //
 // The write is atomic: a temporary file is created in the target's directory,
 // fsynced and renamed over the target, keeping the original permission bits.
@@ -126,6 +139,20 @@ func Apply(c Change, backupDir string, now time.Time) (backupPath string, err er
 		return "", fmt.Errorf("setup: resolve %s: %w", c.Path, err)
 	}
 
+	if c.Delete {
+		if c.Old == nil {
+			return "", errors.New("setup: delete change has no old content")
+		}
+		backupPath, err = writeBackup(backupDir, c.Path, c.Old, now)
+		if err != nil {
+			return "", err
+		}
+		if removeErr := os.Remove(target); removeErr != nil {
+			return backupPath, fmt.Errorf("setup: remove %s: %w", target, removeErr)
+		}
+		return backupPath, nil
+	}
+
 	mode := os.FileMode(0o644)
 	if c.Old != nil {
 		info, statErr := os.Stat(target)
@@ -138,6 +165,8 @@ func Apply(c Change, backupDir string, now time.Time) (backupPath string, err er
 		if err != nil {
 			return "", err
 		}
+	} else if c.Mode != 0 {
+		mode = c.Mode.Perm()
 	}
 
 	if err := writeAtomic(target, c.New, mode); err != nil {

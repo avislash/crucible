@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crucible Status</title>
+<style>
+/* Layout: one column of panels; "Waiting on you" first, then now/next, milestones, issues, decisions. */
+:root {
+  --bg: #f3f2ef; --panel: #ffffff; --fg: #1d1f22; --muted: #5d636b; --line: #dcdad4;
+  --accent: #c2541b;            /* crucible amber */
+  --ok: #2f7d4f; --warn: #a86a00; --bad: #b3261e; --info: #2f5f9e;
+  --chip-bg: #efece6;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #15171a; --panel: #1d2024; --fg: #e8e6e1; --muted: #9aa0a8; --line: #30343a;
+    --accent: #e8793c; --ok: #5fbf85; --warn: #e0a640; --bad: #ef6a5f; --info: #7aa7e6; --chip-bg: #262a2f;
+    color-scheme: dark; }
+}
+:root[data-theme="dark"] { --bg: #15171a; --panel: #1d2024; --fg: #e8e6e1; --muted: #9aa0a8; --line: #30343a;
+  --accent: #e8793c; --ok: #5fbf85; --warn: #e0a640; --bad: #ef6a5f; --info: #7aa7e6; --chip-bg: #262a2f;
+  color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 var(--sans); }
+.wrap { max-width: 1040px; margin: 0 auto; padding: 28px 16px 48px; display: grid; gap: 20px; }
+header h1 { margin: 0; font-size: 26px; letter-spacing: -0.01em; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+header h1 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; transform: translateY(-2px); }
+header p { margin: 6px 0 0; color: var(--muted); max-width: 70ch; }
+.updated { font: 12px var(--mono); color: var(--muted); font-weight: 400; }
+.counts { display: flex; flex-wrap: wrap; gap: 10px; }
+.count { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; min-width: 120px; }
+.count b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+.count span { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.count.attn { border-color: var(--accent); }
+.count.attn b { color: var(--accent); }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; min-width: 0; }
+section h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+ul.items { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+ul.items li { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; align-items: start; }
+ul.items .title { font-weight: 600; }
+ul.items .detail { grid-column: 2; color: var(--muted); font-size: 14px; }
+ul.items .meta { grid-column: 2; font: 12px var(--mono); color: var(--muted); }
+.chip { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.04em; padding: 3px 7px; border-radius: 4px; background: var(--chip-bg); white-space: nowrap; }
+.k-decision { color: var(--accent); } .k-approval { color: var(--bad); } .k-task { color: var(--info); } .k-test { color: var(--ok); }
+.s-high { color: var(--bad); } .s-medium { color: var(--warn); } .s-low { color: var(--muted); }
+.st-open { color: var(--muted); } .st-blocked { color: var(--bad); }
+.pbar { grid-column: 2; display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; margin-top: 4px; }
+.pbar .track { height: 8px; border-radius: 4px; background: var(--chip-bg); overflow: hidden; }
+.pbar .track > i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
+.pbar.stuck .track > i { background: var(--bad); }
+.pbar span { font: 12px var(--mono); color: var(--muted); }
+.live-note { font: 12px var(--mono); color: var(--muted); margin: -6px 0 10px; }
+.st-running, .st-active { color: var(--accent); } .st-done { color: var(--ok); } .st-next { color: var(--info); } .st-later { color: var(--muted); }
+ol.next { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
+.ms { display: grid; gap: 6px; }
+details.ms-row { border-bottom: 1px solid var(--line); padding: 4px 0; }
+details.ms-row > summary { display: grid; grid-template-columns: 18px 48px 1fr auto 90px auto; gap: 10px; align-items: center; padding: 6px 0; cursor: pointer; list-style: none; }
+details.ms-row > summary::-webkit-details-marker { display: none; }
+details.ms-row > summary::before { content: "\25B8"; color: var(--muted); font-size: 12px; transition: transform .15s; }
+details.ms-row[open] > summary::before { transform: rotate(90deg); }
+details.ms-row > summary:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; border-radius: 4px; }
+.ms-count { font: 12px var(--mono); color: var(--muted); }
+.ms-bar { height: 6px; border-radius: 3px; background: var(--chip-bg); overflow: hidden; }
+.ms-bar > i { display: block; height: 100%; background: var(--ok); }
+details.ms-row .note { margin: 0 0 8px 28px; font-size: 14px; color: var(--muted); }
+.ms-items { margin: 0 0 10px 28px; }
+@media (max-width: 640px) { details.ms-row > summary { grid-template-columns: 18px 40px 1fr auto; } details.ms-row > summary .ms-bar, details.ms-row > summary .chip { display: none; } .ms-items, details.ms-row .note { margin-left: 0; } }
+.ms-row:last-child { border-bottom: 0; }
+.ms-row .id { font: 600 13px var(--mono); }
+.ms-row.active .id, .ms-row.active .t { color: var(--accent); }
+.ms-row.later { color: var(--muted); }
+ul.plain { margin: 0; padding-left: 18px; display: grid; gap: 6px; color: var(--fg); }
+.dec { display: grid; grid-template-columns: 96px 1fr; gap: 6px 12px; }
+.dec time { font: 12px var(--mono); color: var(--muted); padding-top: 2px; }
+.empty { color: var(--muted); font-style: italic; }
+.foot { font: 12px var(--mono); color: var(--muted); }
+@media (max-width: 480px) { .dec { grid-template-columns: 1fr; gap: 0 0; } .dec time { padding-top: 8px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1><span class="dot" aria-hidden="true"></span>Crucible status <span class="updated" id="updated"></span></h1>
+    <p id="headline"></p>
+  </header>
+
+  <div class="counts" id="counts"></div>
+
+  <section>
+    <h2>Milestones</h2>
+    <div class="ms" id="milestones"></div>
+  </section>
+
+  <section id="waiting-sec">
+    <h2>Waiting on you</h2>
+    <ul class="items" id="waiting"></ul>
+  </section>
+
+  <div class="grid2">
+    <section>
+      <h2>Running now</h2>
+      <p class="live-note" id="live-note"></p>
+      <ul class="items" id="now"></ul>
+    </section>
+    <section>
+      <h2>Up next</h2>
+      <ol class="next" id="next"></ol>
+    </section>
+  </div>
+
+  <div class="grid2">
+    <section>
+      <h2>Open issues</h2>
+      <ul class="items" id="issues"></ul>
+    </section>
+  </div>
+
+  <div class="grid2">
+    <section>
+      <h2>Known limits (accepted)</h2>
+      <ul class="plain" id="limits"></ul>
+    </section>
+    <section>
+      <h2>Your decisions</h2>
+      <div class="dec" id="decisions"></div>
+    </section>
+  </div>
+
+  <p class="foot">Data: docs/status/status.js, kept up to date by the lead. Full detail: docs/plan.md and docs/architecture.md.</p>
+</div>
+
+<script src="status.js"></script>
+<script src="progress.js" onerror="window.CRUCIBLE_PROGRESS=null"></script>
+<script>
+(function () {
+  const S = window.CRUCIBLE_STATUS;
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  if (!S) { $("headline").textContent = "status.js didn't load. Keep it next to index.html."; return; }
+
+  $("updated").textContent = "updated " + S.updated;
+  $("headline").textContent = S.headline;
+
+  const counts = [
+    { n: S.waiting.length, label: "Waiting on you", attn: S.waiting.length > 0 },
+    { n: S.now.length, label: "Running" },
+    { n: S.issues.length, label: "Open issues" },
+    { n: S.milestones.filter((m) => m.state === "done").length + " / " + S.milestones.length, label: "Milestones done" }
+  ];
+  counts.forEach((c) => { const d = el("div", "count" + (c.attn ? " attn" : "")); d.append(el("b", null, String(c.n)), el("span", null, c.label)); $("counts").append(d); });
+
+  function item(list, chipText, chipCls, title, detail, meta) {
+    const li = el("li");
+    li.append(el("span", "chip " + chipCls, chipText), el("span", "title", title));
+    if (detail) li.append(el("span", "detail", detail));
+    if (meta) li.append(el("span", "meta", meta));
+    list.append(li);
+  }
+  function emptyIf(list, arr, text) { if (!arr.length) list.append(el("li", "empty", text)); }
+
+  S.waiting.forEach((w) => item($("waiting"), w.kind, "k-" + w.kind, w.title, w.detail, w.since ? "since " + w.since : ""));
+  emptyIf($("waiting"), S.waiting, "Nothing is waiting on you.");
+
+  const P = window.CRUCIBLE_PROGRESS;
+  const fmt = (s) => s >= 3600 ? Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m" : Math.floor(s / 60) + "m";
+  function bar(li, t) {
+    const b = el("div", "pbar" + (t.stuck ? " stuck" : ""));
+    const tr = el("div", "track"); const f = el("i"); f.style.width = t.pct + "%"; tr.append(f);
+    b.append(tr, el("span", null, "~" + t.pct + "% · " + fmt(t.elapsed_s) + " of ~" + fmt(t.typical_s) + " · " + t.turns + " turns · last activity " + fmt(t.idle_s) + " ago" + (t.stuck ? " · possibly stuck" : "")));
+    li.append(b);
+    if (t.status) li.append(el("span", "meta", "now: " + t.status));
+  }
+  const tasks = (P && P.tasks) || [], used = new Set();
+  S.now.forEach((n) => {
+    item($("now"), n.state, "st-" + n.state, n.title, n.who, n.since ? "since " + n.since : "");
+    const t = tasks.find((x) => n.job && x.key === n.job);
+    if (t) { used.add(t.key); bar($("now").lastChild, t); }
+  });
+  tasks.filter((t) => !used.has(t.key)).forEach((t) => { item($("now"), "running", "st-running", t.key, t.who, ""); bar($("now").lastChild, t); });
+  emptyIf($("now"), S.now.concat(tasks), "Nothing is running.");
+  $("live-note").textContent = P ? (location.protocol === "file:" ? "Live: refreshes every 30 s · progress as of " + P.generated : "Progress as of " + P.generated + " (this copy updates when the lead republishes)") + ". " + P.note : "";
+  if (location.protocol === "file:") setTimeout(() => location.reload(), 30000);
+
+  S.next.forEach((t) => $("next").append(el("li", null, t)));
+
+  S.milestones.forEach((m) => {
+    const items = m.items || [], done = items.filter((i) => i.state === "done").length;
+    const d = el("details", "ms-row " + m.state);
+    if (m.state === "active") d.open = true;
+    const sum = el("summary");
+    const bar = el("span", "ms-bar"); const fill = el("i"); fill.style.width = (items.length ? Math.round(100 * done / items.length) : 0) + "%"; bar.append(fill);
+    sum.append(el("span", "id", m.id), el("span", "t", m.title), el("span", "ms-count", done + "/" + items.length), bar, el("span", "chip st-" + m.state, m.state));
+    d.append(sum);
+    if (m.note) d.append(el("p", "note", m.note));
+    if (items.length) {
+      const ul = el("ul", "items ms-items");
+      items.forEach((i) => item(ul, i.state, "st-" + i.state, i.text, i.note, ""));
+      d.append(ul);
+    }
+    $("milestones").append(d);
+  });
+
+  const order = { high: 0, medium: 1, low: 2 };
+  S.issues.slice().sort((a, b) => order[a.severity] - order[b.severity])
+    .forEach((i) => item($("issues"), i.severity, "s-" + i.severity, i.title, i.detail, i.area + " · " + i.where));
+  emptyIf($("issues"), S.issues, "No open issues.");
+
+  S.limits.forEach((t) => $("limits").append(el("li", null, t)));
+
+  S.decisions.forEach((d) => { $("decisions").append(el("time", null, d.date), el("span", null, d.text)); });
+})();
+</script>
+</body>
+</html>

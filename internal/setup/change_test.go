@@ -726,6 +726,81 @@ func TestApplyNilOldRefusesExistingEmptyFile(t *testing.T) {
 	}
 }
 
+func TestApplyCreatesMissingFileWithMode(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	path := filepath.Join(root, "settings.json")
+	backupDir := filepath.Join(root, "backups")
+	newContent := []byte("{}\n")
+
+	backupPath, err := Apply(Change{Path: path, Old: nil, New: newContent, Mode: 0o600}, backupDir, time.Now())
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if backupPath != "" {
+		t.Errorf("backup path = %q, want empty for a new file", backupPath)
+	}
+	if got := readTestFile(t, path); !bytes.Equal(got, newContent) {
+		t.Errorf("content = %q, want %q", got, newContent)
+	}
+	assertMode(t, path, 0o600)
+}
+
+func TestApplyDelete(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	path := filepath.Join(root, "settings.json")
+	old := []byte("{\"hooks\":{}}\n")
+	writeTestFile(t, path, old, 0o640)
+	backupDir := filepath.Join(root, "backups")
+
+	backupPath, err := Apply(Change{Path: path, Old: old, Delete: true}, backupDir, time.Now())
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Errorf("file still exists after delete (err = %v)", statErr)
+	}
+	if backupPath == "" {
+		t.Fatal("Apply returned an empty backup path for a deleted existing file")
+	}
+	if got := readTestFile(t, backupPath); !bytes.Equal(got, old) {
+		t.Errorf("backup content = %q, want %q", got, old)
+	}
+	assertMode(t, backupPath, 0o600)
+}
+
+func TestApplyDeleteRefusesChangedFile(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	path := filepath.Join(root, "settings.json")
+	writeTestFile(t, path, []byte("changed\n"), 0o640)
+	backupDir := filepath.Join(root, "backups")
+
+	_, err := Apply(Change{Path: path, Old: []byte("old\n"), Delete: true}, backupDir, time.Now())
+	if err == nil {
+		t.Fatal("Apply deleted a file that changed since the preview; want error")
+	}
+	if got := readTestFile(t, path); string(got) != "changed\n" {
+		t.Errorf("file was removed despite the refusal: %q", got)
+	}
+	if _, statErr := os.Stat(backupDir); !os.IsNotExist(statErr) {
+		t.Errorf("a backup was made despite the refusal (err = %v)", statErr)
+	}
+}
+
+func TestApplyDeleteRequiresOldContent(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if _, err := Apply(Change{Path: path, Delete: true}, t.TempDir(), time.Now()); err == nil {
+		t.Fatal("Apply deleted a file with no old content; want error")
+	}
+}
+
 func numberedContent(n int, prefix string) []byte {
 	var b strings.Builder
 	for i := 0; i < n; i++ {

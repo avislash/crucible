@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/avislash/crucible/internal/event"
+	"github.com/avislash/crucible/internal/hook"
 	"github.com/avislash/crucible/internal/session"
 )
 
@@ -55,6 +57,22 @@ type Config struct {
 	// CheckPeer validates the user on the other end of a connection. Empty
 	// means session.CheckPeer.
 	CheckPeer func(*net.UnixConn) error
+	// Sink stores event batches. Nil discards them until the outbox exists.
+	Sink Sink
+	// Machine is the event machine name. Empty means the short hostname.
+	Machine string
+	// RequestByteLimit bounds in-flight request bytes across all connections.
+	// Zero means 128 MiB.
+	RequestByteLimit int64
+	// RequestReadTimeout bounds reading one request frame. Zero means 2s.
+	RequestReadTimeout time.Duration
+	// FollowerByteLimit bounds one follower's queued event bytes. Zero means
+	// 16 MiB.
+	FollowerByteLimit int64
+	// QueueMaxEvents and QueueMaxBytes bound the pending event queue. Zero
+	// means 100,000 events and 256 MiB.
+	QueueMaxEvents int
+	QueueMaxBytes  int64
 }
 
 // Service is the local background service.
@@ -64,6 +82,17 @@ type Service struct {
 
 	holderCommand HolderCommand
 	checkPeer     func(*net.UnixConn) error
+	sink          Sink
+	machine       string
+
+	requestBytes       *byteLimiter
+	requestReadTimeout time.Duration
+	followerByteLimit  int64
+	queueMaxEvents     int
+	queueMaxBytes      int64
+	hookFrames         chan hookFrame
+	eventsWG           sync.WaitGroup
+	handlersDone       chan struct{}
 
 	// startMu serializes starts, including name selection. reserved holds the
 	// names of sessions this service started whose holder has not exited yet,
@@ -71,6 +100,11 @@ type Service struct {
 	// name.
 	startMu  sync.Mutex
 	reserved map[string]struct{}
+
+	// harnessPIDMu guards harnessPIDs, the cache of session ID to harness PID
+	// used to attribute hook events.
+	harnessPIDMu sync.Mutex
+	harnessPIDs  map[string]int
 }
 
 // New returns a Service with cfg applied.
@@ -84,18 +118,50 @@ func New(cfg Config) *Service {
 	if cfg.CheckPeer == nil {
 		cfg.CheckPeer = session.CheckPeer
 	}
+	if cfg.Sink == nil {
+		cfg.Sink = discardSink{}
+	}
+	if cfg.Machine == "" {
+		cfg.Machine = event.Machine()
+	}
+	if cfg.RequestByteLimit <= 0 {
+		cfg.RequestByteLimit = defaultRequestByteLimit
+	}
+	if cfg.RequestReadTimeout <= 0 {
+		cfg.RequestReadTimeout = defaultRequestReadTimeout
+	}
+	if cfg.FollowerByteLimit <= 0 {
+		cfg.FollowerByteLimit = defaultFollowerByteLimit
+	}
+	if cfg.QueueMaxEvents <= 0 {
+		cfg.QueueMaxEvents = defaultQueueMaxEvents
+	}
+	if cfg.QueueMaxBytes <= 0 {
+		cfg.QueueMaxBytes = defaultQueueMaxBytes
+	}
 	return &Service{
-		runtimeDir:    cfg.RuntimeDir,
-		log:           cfg.Log,
-		holderCommand: cfg.HolderCommand,
-		checkPeer:     cfg.CheckPeer,
-		reserved:      make(map[string]struct{}),
+		runtimeDir:         cfg.RuntimeDir,
+		log:                cfg.Log,
+		holderCommand:      cfg.HolderCommand,
+		checkPeer:          cfg.CheckPeer,
+		sink:               cfg.Sink,
+		machine:            cfg.Machine,
+		requestBytes:       newByteLimiter(cfg.RequestByteLimit),
+		requestReadTimeout: cfg.RequestReadTimeout,
+		followerByteLimit:  cfg.FollowerByteLimit,
+		queueMaxEvents:     cfg.QueueMaxEvents,
+		queueMaxBytes:      cfg.QueueMaxBytes,
+		hookFrames:         make(chan hookFrame, hookFrameBuffer),
+		handlersDone:       make(chan struct{}),
+		reserved:           make(map[string]struct{}),
+		harnessPIDs:        make(map[string]int),
 	}
 }
 
-// Run listens on the service socket and serves start requests until ctx is
-// cancelled. Cancelling ctx closes the socket and returns nil; holders are
-// never signalled and keep their sessions running.
+// Run listens on the service socket (start requests) and the events socket
+// (hook reports and live followers) until ctx is cancelled. Cancelling ctx
+// closes the sockets and returns nil; holders are never signalled and keep
+// their sessions running.
 func (s *Service) Run(ctx context.Context) error {
 	runtimeDir := s.runtimeDir
 	if runtimeDir == "" {
@@ -116,23 +182,42 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer func() { _ = ln.Close() }()
 
+	eventsPath := hook.EventsSocketPath(runtimeDir)
+	eventsLn, err := session.ListenUnix(eventsPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = eventsLn.Close() }()
+
+	queue := newEventQueue(s.log, s.sink, s.queueMaxEvents, s.queueMaxBytes)
+	go queue.run(ctx)              // #nosec G118 -- ctx is the service's lifetime, not a request
+	go s.runHookWorker(ctx, queue) // #nosec G118 -- ctx is the service's lifetime, not a request
+
 	s.logf("listening on %s", sockPath)
+	s.logf("events on %s", eventsPath)
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
+		_ = eventsLn.Close()
+	}()
+	eventsDone := make(chan struct{})
+	go func() { // #nosec G118 -- ctx is the service's lifetime, not a request
+		s.serveEvents(ctx, eventsLn, queue)
+		close(eventsDone)
 	}()
 
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				s.logf("stopped")
-				return nil
-			}
-			return fmt.Errorf("service: accept: %w", err)
-		}
-		go s.handleConn(conn)
-	}
+	s.acceptLoop(ctx, ln, "", s.handleConn, nil)
+	// Wait for the events accept loop to stop adding handlers, then let the
+	// followers write their final "service stopped" notices and the hook
+	// handlers finish handing off frames. After that the worker drains the
+	// already-acked frames and the queue performs its final flush.
+	<-eventsDone
+	s.eventsWG.Wait()
+	close(s.handlersDone)
+	<-queue.workerDone
+	<-queue.flushDone
+	s.logf("stopped")
+	return nil
 }
 
 // handleConn serves one connection: one request, one response.

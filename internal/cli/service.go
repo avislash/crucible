@@ -2,13 +2,13 @@ package cli
 
 import (
 	"io"
+	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/spf13/cobra"
 
-	"github.com/avislash/crucible/internal/service"
-	"github.com/avislash/crucible/internal/session"
+	"github.com/avislash/crucible/internal/localsvc"
 )
 
 // newServiceCommand returns the service command and its subcommands.
@@ -22,22 +22,25 @@ func newServiceCommand(errOut io.Writer) *cobra.Command {
 }
 
 // newServiceRunCommand runs the service in the foreground, as the systemd unit
-// and the launchd job do.
+// and the launchd job do. The wiring (outbox, age timer, forwarder, service)
+// lives in internal/localsvc, shared with tools that need the same wiring.
 func newServiceRunCommand(errOut io.Writer) *cobra.Command {
-	return &cobra.Command{
+	var hubAddr string
+	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "Run the local service in the foreground",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			runtimeDir, err := session.RuntimeDir()
-			if err != nil {
-				return err
+			address := hubAddr
+			if address == "" {
+				address = os.Getenv("CRUCIBLE_HUB")
 			}
-			svc := service.New(service.Config{RuntimeDir: runtimeDir, Log: errOut})
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT)
 			defer stop()
-			return svc.Run(ctx)
+			return localsvc.Run(ctx, localsvc.Config{HubAddress: address, Log: errOut})
 		},
 	}
+	cmd.Flags().StringVar(&hubAddr, "hub", "", "hub address for forwarding events (or set CRUCIBLE_HUB)")
+	return cmd
 }

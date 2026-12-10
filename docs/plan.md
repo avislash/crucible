@@ -90,7 +90,9 @@ Delivers: the local service (user-level systemd unit on Linux, launchd on
 macOS); `crucible run`, `crucible attach`, `crucible ls`; replay buffer;
 sizing; detaching with `Ctrl+]` (moved from "Not in version 1", owner's decision 2026-11-25);
 non-interactive pass-through; the interactive-only alias block
-(architecture.md section 2, "What hosting looks like", "Shell aliases").
+(architecture.md section 2, "What hosting looks like", "Shell aliases"). (The alias block is
+library code only; crucible never installs aliases, owner decision
+2026-11-29.)
 
 Depends on: M0.
 
@@ -128,7 +130,8 @@ Done when:
 Delivers: `crucible hook` for Claude Code's SessionStart, SessionEnd,
 UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure,
 SubagentStart, SubagentStop and Stop (design: architecture.md section 2,
-"How events are collected"); `crucible hooks install/remove`; the
+"How events are collected"); `crucible harness add/remove/list` for
+Claude Code, hooks only (setup.md); the
 event format with schema validation; `CRUCIBLE_SESSION_ID` set on hosted
 sessions; child-session detection; the client outbox; and
 `crucible events --follow` for watching events in a terminal.
@@ -164,12 +167,17 @@ Done when:
       call, measured.
 - [ ] Load test: 200 simulated concurrent agent loops (parallel agents and
       their subagents) at 500 events/s sustained for 10 minutes, with hook
-      p99 under 10 ms and no lost events.
+      p99 under 25 ms (the hook's own give-up limit) and no lost events.
+      Measured on the owner's laptop under normal use, as the median p99
+      of 3 runs. p99 under 10 ms stays a goal, not a gate (owner's decision
+      2026-11-30: the 10 ms p99 swung 9-21 ms with machine activity while
+      the median stayed at 3 ms).
 - [ ] With the hub unreachable for an hour of that load, events are
       delivered in order once it returns; past the cap, a `gap` event is
       recorded and agents are unaffected.
-- [ ] Installing and removing the hooks restores `~/.claude/settings.json`
-      exactly (byte-compare against the backup).
+- [ ] `crucible harness add claude` then `remove claude` restores
+      `~/.claude/settings.json` exactly (byte-compare against the backup),
+      and neither touches any shell file.
 
 ### M3. Hub core: event API and Anthropic pass-through
 
@@ -179,7 +187,7 @@ WebSocket live stream, pairing and machine tokens) and `crucible server gw`
 linking, usage parsing, tokens/s, `tool.intent`, deduplicated encrypted
 payloads, redaction); Compose file with just these two; the client forwards
 events to the hub; `crucible init server` and `crucible init client`
-(pairing and Claude Code only).
+(pairing and Claude Code only), re-runnable as setup.md describes.
 
 Depends on: M2. Blocked by nothing: the pass-through was verified
 (architecture.md 3.1).
@@ -196,6 +204,11 @@ Done when:
       contains an `Authorization` header value or an `sk-ant-` token.
 - [ ] The system prompt and tool list are stored once across many turns
       (storage grows by the conversation, not by the whole request).
+- [ ] Re-running `crucible init client` starts every question at the
+      last answer, skips finished steps, changes nothing when nothing is
+      changed (files byte-compared), and can add or remove a harness and
+      change a setting, each after a preview. `harness add/remove` and
+      `init client` give the same result from the same answers.
 - [ ] If the hub is down, the client buffers events and Claude Code falls
       back to calling Anthropic directly.
 
@@ -292,7 +305,7 @@ Done when:
 Delivers: LiteLLM in the stack with the DeepSeek route (OpenAI format and
 Anthropic format) and per-agent virtual keys; crucible-managed model-server
 keys (generated, given to LiteLLM, rotated); the Hermes adapter;
-`crucible harness add/remove/list`; `claude-spark` authenticating to the
+Hermes in `crucible harness add/remove/list` and `init client`; `claude-spark` authenticating to the
 DeepSeek route with a LiteLLM virtual key (never the Claude sign-in token;
 architecture.md 3.1).
 
@@ -440,6 +453,76 @@ F15):**
 - [ ] Check once in each terminal the owner uses (Windows Terminal in
       particular) that scrollback is kept under a scroll region, and that
       the region survives the alternate screen.
+
+**Client outbox (M2-T2; minor items left after Mythos review #14,
+2026-11-29). Added by the lead; the owner can promote any of them.**
+
+- [ ] Anthropic key redaction depends on today's `<letters><2 digits>`
+      type prefix (`api03`, `oat01`). A future shape (`api3`, `api100`)
+      is missed when the key directly follows a letter, digit, `_` or
+      `-`; at a token boundary the generic `sk-` rule still catches it.
+      A path like "desk-ant-api03-notes" is partly redacted.
+- [ ] Gap counts overstate when a size trim lands during a send (accepted
+      in the spec; counts never understate).
+- [ ] A second age gap can exist briefly after a clock anomaly (hook times
+      far in the past), until the boundary passes it.
+- [ ] `Reject` doesn't confirm the row at that sequence is still the same
+      event before replacing it; only the gap's reason label can be wrong.
+- [ ] No test fails if the forwarder leaves its in-flight range set after
+      replacing a corrupt row (it only delays one age trim).
+
+**Harness setup (M2-T3; minor items from Mythos review #15, 2026-11-29).
+Added by the lead; the owner can promote any of them.**
+
+- [ ] Old backups in `~/.config/crucible/backups/` are never pruned. Keep
+      the ones a record points at, and prune the rest after a while.
+- [ ] If saving `harnesses.json` fails after the settings file was
+      written, the hooks are installed with no record (a second `add`
+      repairs it). Say so clearly when it happens.
+- [ ] The preview header names a symlinked settings file, not the file it
+      resolves to.
+- [ ] The diff preview prints file content to the terminal unsanitised
+      (escape sequences in a settings value would reach the terminal).
+- [ ] From Mythos review #16 (2026-11-30): binaries under `/dev/shm` or
+      `/run/user/<uid>` are not refused as temporary.
+- [ ] With `TMPDIR` set to the home folder or `/`, every binary path is
+      refused as temporary.
+- [ ] A binary not named `crucible` (for example `crucible-linux-amd64`)
+      makes every `add` report "installed" and write another backup, and
+      its entries are only recognised through the state record.
+- [ ] A state folder the user made read-only (`chmod 500`) is silently
+      set back to 0700.
+- [ ] From the owner's M2 test (2026-11-30): `remove` deletes a settings
+      file it created but leaves the empty `.claude/` folder it also
+      created. Remove the folder too when crucible made it and it is empty.
+
+**M2 events (from the Mythos review of M2-T6..T9, 2026-12-05):**
+- [ ] The hook sends a late note on any dial or write error, not only at
+      its deadline, so with the service down every hook dials twice.
+- [ ] Runtime-folder lookup, its lstat and the peer check run outside the
+      hook's deadline; a stalled filesystem could exceed 25/30 ms.
+- [ ] Late-note tests assert wall times under `-race`; may flake on a
+      busy machine.
+- [ ] The service reads a late note up to 16 MiB before refusing it over
+      512 bytes; cap by frame type once the header is read.
+- [ ] A gap event that fails validation is dropped with only a log line.
+- [ ] Back-to-back batches over 1,000 events could still drop a healthy
+      follower (suspected, not reproduced).
+- [ ] `events --follow` prints no "reconnected" line after a dial-error
+      outage.
+- [ ] The text view shows gap events with no reason or count; show
+      `reason ×dropped`.
+- [ ] Pre-existing: a failed outbox write folds a gap standing for N
+      losses into a `write` gap counting 1, and loses its reason.
+- [ ] Pre-existing: a panic inside the queue's enqueue would deadlock
+      with the recover handler (no current panic source).
+- [ ] Pre-existing: Ctrl+C can hang `events --follow` while stdout is
+      blocked by a paused reader.
+- [ ] Tests: negative checks by sleeping (200 ms, 100 ms); no tests for
+      backoff doubling, the dial-error message, the late-note `dial` and
+      `write` stages, the late-path deadline and grace check, the final
+      flush storing shutdown gaps, and the truncated conversion and
+      validation reject paths.
 
 ## Open questions that block milestones
 

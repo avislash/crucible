@@ -31,6 +31,9 @@ func NewRootCommand(out, errOut io.Writer) *cobra.Command {
 		newLsCommand(out),
 		newServiceCommand(errOut),
 		newSessionHostCommand(),
+		newHookCommand(),
+		newEventsCommand(out, errOut),
+		newHarnessCommand(out, errOut),
 	)
 	return root
 }
