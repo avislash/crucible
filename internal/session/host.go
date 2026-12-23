@@ -40,6 +40,11 @@ var activeStallPoll = 50 * time.Millisecond
 var (
 	activeHighWater = 1 << 20
 	activeLowWater  = 256 << 10
+	// nonActiveBehind is the minimum distance a non-active view may fall behind
+	// before it is disconnected. Non-active views never pause the reader. The
+	// actual per-view limit follows a larger replay size. It is a variable so
+	// tests can make the pending limit easier to reach.
+	nonActiveBehind = 8 << 20
 )
 
 // outputCoalesceDelay is how long a writer waits for more output before sending
@@ -54,10 +59,6 @@ const (
 	// is recorded after each piece, so a slow reader that keeps consuming is
 	// never considered stalled.
 	progressChunkSize = 4 << 10
-	// nonActiveBehind is the minimum distance a non-active view may fall behind
-	// before it is disconnected. Non-active views never pause the reader. The
-	// actual per-view limit follows a larger replay size.
-	nonActiveBehind = 8 << 20
 	// helloTimeout is how long a new connection may take to send its hello.
 	helloTimeout = 10 * time.Second
 	// drainTimeout bounds how long the holder waits for final PTY output when
@@ -160,7 +161,9 @@ type view struct {
 	// Rows when the view is taller than the shared height, or 0 when no region
 	// is applied. Guarded by host.mu, like size.
 	region uint16
-	// rewriter rewrites harness region resets while this view is taller. It is
+	// rewriter scans the view's harness output. It rewrites region resets
+	// while the view is taller and holds incomplete harness sequences and
+	// characters so holder sequences are only inserted between them. It is
 	// part of the view's output stream and is guarded by mu.
 	rewriter regionRewriter
 
@@ -213,8 +216,25 @@ func Host(ctx context.Context, runtimeDir string, spec Spec) (int, error) {
 	sockPath := SocketPath(runtimeDir, spec.ID)
 	metaFile := metaPath(runtimeDir, spec.ID)
 
-	// Publish the metadata before the socket exists, so a socket that answers
-	// always has metadata behind it. The harness PID is filled in later.
+	size := spec.Size
+	if size.Cols == 0 || size.Rows == 0 {
+		size = Size{Cols: defaultCols, Rows: defaultRows}
+	}
+
+	// Bind the socket before publishing the metadata, so a session that appears
+	// in the listing can always be attached: a client that reads the metadata
+	// and dials must not race the listener. acceptLoop starts only after this
+	// write, so a connection is never accepted before the metadata exists. The
+	// harness PID is filled in later.
+	ln, err := listenUnix(sockPath)
+	if err != nil {
+		return 0, err
+	}
+	// Closing the listener stops accepting views but must not unlink the
+	// socket: the final output and exit frame are written after that, and the
+	// file is removed explicitly at the very end.
+	ln.SetUnlinkOnClose(false)
+
 	meta := Meta{
 		ID:         spec.ID,
 		Name:       spec.Name,
@@ -223,24 +243,13 @@ func Host(ctx context.Context, runtimeDir string, spec Spec) (int, error) {
 		Started:    time.Now(),
 		HolderPID:  os.Getpid(),
 		HarnessPID: 0,
+		Cols:       size.Cols,
+		Rows:       size.Rows,
 	}
 	if err := writeMetaAtomic(metaFile, meta); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
 		return 0, err
-	}
-
-	ln, err := listenUnix(sockPath)
-	if err != nil {
-		_ = os.Remove(metaFile)
-		return 0, err
-	}
-	// Closing the listener stops accepting views but must not unlink the
-	// socket: the final output and exit frame are written after that, and the
-	// file is removed explicitly at the very end.
-	ln.SetUnlinkOnClose(false)
-
-	size := spec.Size
-	if size.Cols == 0 || size.Rows == 0 {
-		size = Size{Cols: defaultCols, Rows: defaultRows}
 	}
 
 	// The context is handled below (SIGHUP, then SIGKILL after a grace period),
@@ -434,8 +443,10 @@ func (h *host) startHarnessLocked(size Size) error {
 	}
 	// StartWithSize resizes through pty.Setsize, which calls (*os.File).Fd()
 	// and leaves the master in blocking mode. Replace it with a non-blocking,
-	// poller-backed duplicate when the platform supports it; otherwise keep
-	// the original blocking master and accept the lost drain-deadline bound.
+	// poller-backed duplicate when the platform supports it. darwin keeps the
+	// blocking master because kqueue may accept a PTY but never fire; any
+	// platform whose poller rejects the descriptor keeps it too. Those
+	// platforms lose the drain deadline's ability to interrupt a blocked read.
 	ptmx = nonblockingPTY(ptmx)
 	h.ptmx = ptmx
 	h.appliedSize = size
@@ -448,6 +459,8 @@ func (h *host) startHarnessLocked(size Size) error {
 		Started:    time.Now(),
 		HolderPID:  os.Getpid(),
 		HarnessPID: h.cmd.Process.Pid,
+		Cols:       size.Cols,
+		Rows:       size.Rows,
 	}
 	if err := writeMetaAtomic(h.metaFile, meta); err != nil {
 		_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGKILL)
@@ -528,33 +541,36 @@ func (h *host) handleConn(conn net.Conn) {
 	eff := h.effectiveSizeIncludingLocked(v)
 	rows := eff.Rows
 	taller := rows > 0 && v.size.Rows > rows
+	var initial []byte
 	if taller {
 		v.region = rows
-		if !v.appendInitial(initialRegionSeq(v.size.Rows, rows)) {
-			h.mu.Unlock()
-			v.closeOnce.Do(func() { _ = conn.Close() })
-			return
-		}
+		initial = initialRegionSeq(v.size.Rows, rows)
 	}
 
-	// Queue the mode prefix first, then the filtered replay. Both are sent
-	// before any live output because the view is registered under the same
-	// lock that reads the buffer. The pending limit is derived from the replay
-	// size, so this can only fail when the replay itself exceeded its limit.
+	// Scan the replay through the view's rewriter now, so a split sequence or
+	// character at the end of the snapshot stays pending and the exact bytes
+	// queued are known. The rewriter also rewrites the harness's region resets
+	// for a taller view.
 	prefix := h.modes.prefix()
-	replay := filterReplay(h.buf.snapshot())
-	if !v.appendInitial(prefix) {
-		h.mu.Unlock()
-		v.closeOnce.Do(func() { _ = conn.Close() })
-		return
-	}
+	rawReplay := filterReplay(h.buf.snapshot())
+	var replay []byte
 	if taller {
-		if !v.appendRewrittenInitial(replay, rows) {
-			h.mu.Unlock()
-			v.closeOnce.Do(func() { _ = conn.Close() })
-			return
-		}
-	} else if !v.appendInitial(replay) {
+		replay = v.rewriter.feed(rawReplay, rows)
+	} else {
+		replay = v.rewriter.feed(rawReplay, 0)
+	}
+
+	// Leave room in the pending limit for the initial sequences, the rewritten
+	// replay, any bytes the rewriter is still holding, and one live read. A
+	// very tall view's scrollback push and a replay full of region resets can
+	// otherwise exceed the limit derived from the replay size, and the attach
+	// would be dropped silently.
+	need := len(initial) + len(prefix) + len(replay) + len(v.rewriter.pending) + len(v.rewriter.held) + outputChunkSize
+	if need > v.limit {
+		v.limit = need
+	}
+
+	if !v.appendInitial(initial) || !v.appendInitial(prefix) || !v.appendInitial(replay) {
 		h.mu.Unlock()
 		v.closeOnce.Do(func() { _ = conn.Close() })
 		return
@@ -647,7 +663,12 @@ func (h *host) signalStart() {
 // the first drainBudgetBytes of the post-exit drain.
 func (h *host) readPTY() {
 	defer close(h.readDone)
+	h.readLoop(h.ptmx)
+}
 
+// readLoop is readPTY's body with the source passed in, so tests can exercise
+// the EAGAIN retry without a real PTY.
+func (h *host) readLoop(r io.Reader) {
 	buf := make([]byte, outputChunkSize)
 	for {
 		select {
@@ -672,7 +693,7 @@ func (h *host) readPTY() {
 			h.waitForActiveDrain()
 		}
 
-		n, err := h.ptmx.Read(buf)
+		n, err := r.Read(buf)
 		select {
 		case <-h.readStop:
 			return
@@ -861,20 +882,20 @@ func (h *host) enqueueOutput(v *view, data []byte) bool {
 	active := h.active == v
 	rows := h.effectiveSizeLocked().Rows
 	taller := rows > 0 && v.size.Rows > rows
+	var feedRows uint16
+	if taller {
+		feedRows = rows
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	defer h.mu.Unlock()
 	if v.closed {
 		return false
 	}
-	out := data
-	if taller {
-		out = v.rewriter.feed(data, rows)
-	} else if pending := v.rewriter.flush(); len(pending) > 0 {
-		// A view that stopped being taller gets any held harness bytes
-		// unchanged, in stream order, before this read.
-		out = append(pending, data...)
-	}
+	// Scan every view's output, not only a taller view's, so a holder
+	// sequence queued between reads is never inserted inside a harness
+	// sequence or UTF-8 character.
+	out := v.rewriter.feed(data, feedRows)
 	if !active && len(v.buf)+len(out) > v.limit {
 		return false
 	}
@@ -919,9 +940,9 @@ func (h *host) waitViewExit(v *view) {
 	}
 }
 
-// appendInitial queues the mode prefix or replay into a new view. The pending
-// limit is derived from the replay size, so this only fails if the replay
-// itself overflowed its own limit.
+// appendInitial queues the initial region sequence, mode prefix or replay into
+// a new view. The pending limit is raised in handleConn to leave room for these
+// bytes, so this only fails if the view was closed meanwhile.
 func (v *view) appendInitial(p []byte) bool {
 	if len(p) == 0 {
 		return true
@@ -935,55 +956,31 @@ func (v *view) appendInitial(p []byte) bool {
 	return true
 }
 
-// appendRewrittenInitial queues a replay through the view's region rewriter.
-// The rewriter state carries over to live output, so a sequence split across
-// the replay snapshot and the first live read is still rewritten correctly.
-func (v *view) appendRewrittenInitial(p []byte, rows uint16) bool {
-	if len(p) == 0 {
-		return true
-	}
+// appendRegion queues a region control sequence for v. It is called with
+// host.mu held, so the sequence stays ordered with the view's output. When the
+// rewriter is in the middle of a harness sequence or character, or the harness
+// has an open cursor save, the sequence is held until it is safe to insert.
+func (v *view) appendRegion(seq []byte) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
-		return false
-	}
-	out := v.rewriter.feed(p, rows)
-	if len(v.buf)+len(out) > v.limit {
-		return false
-	}
-	if len(out) > 0 {
-		v.buf = append(v.buf, out...)
-	}
-	return true
-}
-
-// appendRegion queues a region control sequence for v, optionally flushing an
-// incomplete harness sequence unchanged and resetting the rewriter. It is
-// called with host.mu held, so the sequence stays ordered with the view's
-// output.
-func (v *view) appendRegion(seq []byte, flushPending, resetRewriter bool) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed || len(seq) == 0 {
 		return
 	}
-	if flushPending {
-		if p := v.rewriter.flush(); len(p) > 0 {
-			v.buf = append(v.buf, p...)
+	if v.rewriter.canEmitHeld() {
+		if held := v.rewriter.takeHeld(); len(held) > 0 {
+			v.buf = append(v.buf, held...)
 		}
-	}
-	if resetRewriter {
-		v.rewriter.reset()
-	}
-	if len(seq) > 0 {
 		v.buf = append(v.buf, seq...)
+	} else {
+		v.rewriter.hold(seq)
 	}
 	v.cond.Signal()
 }
 
 // flushRewriter appends any incomplete harness bytes the region rewriter is
-// holding, unchanged, to the view's output. It is called before the exit frame
-// so the tail is not lost when the harness ends mid-sequence.
+// holding, unchanged, followed by any queued holder sequences, to the view's
+// output. It is called before the exit frame so the tail is not lost when the
+// harness ends mid-sequence.
 func (v *view) flushRewriter() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -1122,16 +1119,22 @@ func (h *host) handleResize(v *view, sz Size) {
 		return
 	}
 	before := h.effectiveSizeLocked()
-	old := v.size
 	v.size = sz
 	after := h.effectiveSizeLocked()
 	h.applySizeLocked()
-	h.updateRegionsLocked()
-	// A view that shrank can lower the effective size. A height-only change
-	// makes the harness do a partial redraw, so nudge the width to force a
-	// full one. The nudge runs after the lock is released.
-	shrank := sz.Cols < old.Cols || sz.Rows < old.Rows
-	nudge := shrank && before != after && !h.exiting && h.ptmx != nil
+	// Terminals drop a scroll region on resize, so re-send it (with the clear
+	// below) for the view that resized when it is still taller than the shared
+	// height.
+	var force *view
+	if after.Rows > 0 && v.size.Rows > after.Rows {
+		force = v
+	}
+	h.updateRegionsWithLocked(force)
+	// Any change of the shared size makes the harness do a partial redraw, so
+	// nudge the width to force a full one. This includes a height-only grow
+	// when the smallest view gets taller. The nudge runs after the lock is
+	// released.
+	nudge := before != after && !h.exiting && h.ptmx != nil
 	h.mu.Unlock()
 	if nudge {
 		go h.redraw()
@@ -1255,39 +1258,51 @@ func effectiveSizeOf(views map[*view]struct{}, extra *view) Size {
 // updateRegionsLocked recomputes each view's scroll region for the current
 // effective height and queues any needed sequences. The caller holds h.mu.
 func (h *host) updateRegionsLocked() {
+	h.updateRegionsWithLocked(nil)
+}
+
+// updateRegionsWithLocked recomputes each view's scroll region. force, when
+// non-nil, is a view whose region is re-sent even if it is unchanged; a resize
+// uses this because terminals drop the region when the terminal is resized.
+// The caller holds h.mu.
+func (h *host) updateRegionsWithLocked(force *view) {
 	rows := h.effectiveSizeLocked().Rows
 	for v := range h.views {
-		h.updateViewRegionLocked(v, rows)
+		h.updateViewRegionLocked(v, rows, v == force)
 	}
 }
 
 // updateViewRegionLocked brings one view's applied region in line with the
 // shared height. The applied region is tracked so an unchanged region is not
-// re-sent. The caller holds h.mu.
-func (h *host) updateViewRegionLocked(v *view, rows uint16) {
+// re-sent, unless force asks for it. The caller holds h.mu.
+func (h *host) updateViewRegionLocked(v *view, rows uint16, force bool) {
 	taller := rows > 0 && v.size.Rows > rows
 	var desired uint16
 	if taller {
 		desired = rows
 	}
-	if desired == v.region {
+	forceRegion := force && desired > 0
+	if desired == v.region && !forceRegion {
 		return
 	}
 	if desired > 0 {
-		// Clear below the region when the view becomes taller or the shared
-		// height shrinks: content below the old region is now outside it.
-		needClear := v.region == 0 || desired < v.region
+		// Clear below the region when the view becomes taller, the shared
+		// height shrinks, or a resize dropped the region: content below the
+		// old region is now outside it.
+		needClear := v.region == 0 || desired < v.region || force
 		seq := regionSetSeq(desired)
 		if needClear {
 			seq = append(seq, clearBelowSeq(desired)...)
 		}
-		v.appendRegion(seq, false, v.region == 0)
+		v.appendRegion(seq)
 		v.region = desired
 		return
 	}
-	// The view is no longer taller: flush any held harness bytes unchanged and
-	// restore the full-screen region.
-	v.appendRegion(regionResetSeq(), true, true)
+	// The view is no longer taller: restore the full-screen region. Any
+	// incomplete harness bytes stay pending and are sent unchanged once the
+	// harness finishes them, so the holder sequence is never inserted inside
+	// one of the harness's sequences.
+	v.appendRegion(regionResetSeq())
 	v.region = 0
 }
 
@@ -1351,6 +1366,18 @@ func pollerBacked(f *os.File) bool {
 // after the drain deadline. A platform whose poller rejects the descriptor
 // keeps today's blocking master rather than failing the session start.
 func nonblockingPTY(ptmx *os.File) *os.File {
+	return nonblockingPTYFor(runtime.GOOS, ptmx)
+}
+
+// nonblockingPTYFor is nonblockingPTY with the platform passed in, so tests can
+// pin the darwin behavior on any host. On darwin the PTY master is kept
+// blocking: kqueue accepts it but may never fire (creack/pty#52 and #53,
+// golang/go#22099), which would leave the session with no output. The cost is
+// losing the drain deadline's ability to interrupt a blocked read there.
+func nonblockingPTYFor(goos string, ptmx *os.File) *os.File {
+	if goos == "darwin" {
+		return ptmx
+	}
 	fd, err := unix.FcntlInt(ptmx.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return ptmx

@@ -21,10 +21,8 @@ func TestAliasBlockGolden(t *testing.T) {
 
 	got := mustAliasBlock(t, "claude", "hermes")
 	want := "# >>> crucible >>>\n" +
-		"if [[ $- == *i* ]]; then\n" +
-		"  alias claude='crucible run claude'\n" +
-		"  alias hermes='crucible run hermes'\n" +
-		"fi\n" +
+		"alias claude='crucible run claude'\n" +
+		"alias hermes='crucible run hermes'\n" +
 		"# <<< crucible <<<\n"
 	if got != want {
 		t.Errorf("AliasBlock = %q, want %q", got, want)
@@ -36,9 +34,7 @@ func TestAliasBlockSingleHarness(t *testing.T) {
 
 	got := mustAliasBlock(t, "claude")
 	want := "# >>> crucible >>>\n" +
-		"if [[ $- == *i* ]]; then\n" +
-		"  alias claude='crucible run claude'\n" +
-		"fi\n" +
+		"alias claude='crucible run claude'\n" +
 		"# <<< crucible <<<\n"
 	if got != want {
 		t.Errorf("AliasBlock = %q, want %q", got, want)
@@ -67,7 +63,7 @@ func TestAliasBlockValidNames(t *testing.T) {
 			t.Errorf("AliasBlock(%q) error = %v, want nil", name, err)
 			continue
 		}
-		wantLine := "  alias " + name + "='crucible run " + name + "'\n"
+		wantLine := "alias " + name + "='crucible run " + name + "'\n"
 		if !strings.Contains(block, wantLine) {
 			t.Errorf("AliasBlock(%q) = %q, want line %q", name, block, wantLine)
 		}
@@ -132,10 +128,10 @@ func TestApplyBlock(t *testing.T) {
 			want:    block,
 		},
 		{
-			name:    "content without trailing newline gets a newline and a separator",
+			name:    "content without trailing newline gets one newline before the block",
 			content: "export PATH=/bin",
 			block:   block,
-			want:    "export PATH=/bin\n\n" + block,
+			want:    "export PATH=/bin\n" + block,
 		},
 		{
 			name:    "content with trailing newline gets one separator",
@@ -234,9 +230,9 @@ func TestRemoveBlock(t *testing.T) {
 			want:    "",
 		},
 		{
-			name:    "block after a lone newline keeps that newline",
+			name:    "block at the end after a single newline drops that newline",
 			content: "export PATH=/bin\n" + block,
-			want:    "export PATH=/bin\n",
+			want:    "export PATH=/bin",
 		},
 		{
 			name:    "block at the start leaves the rest",
@@ -256,7 +252,7 @@ func TestRemoveBlock(t *testing.T) {
 		{
 			name:    "CRLF line before the block keeps its carriage return",
 			content: "before\r\n" + block,
-			want:    "before\r\n",
+			want:    "before\r",
 		},
 		{
 			name:    "block after a lone leading newline removes it",
@@ -349,9 +345,8 @@ func TestBlockMalformed(t *testing.T) {
 }
 
 // TestBlockRoundTrip is the property the brief requires: removing a block
-// that ApplyBlock added gives back the original bytes exactly for content that
-// is empty or ends in a newline. Content without a final newline gains one,
-// because ApplyBlock has to add a newline before its blank separator line.
+// that ApplyBlock added gives back the original bytes exactly, including
+// content without a final newline.
 func TestBlockRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -399,13 +394,32 @@ func TestBlockRoundTrip(t *testing.T) {
 				t.Fatalf("content %d, block %d: RemoveBlock: %v", ci, bi, err)
 			}
 			want := []byte(content)
-			if len(want) > 0 && want[len(want)-1] != '\n' {
-				want = append(want, '\n')
-			}
 			if !bytes.Equal(got, want) {
 				t.Errorf("round trip failed for content %d %q and block %d %q: got %q, want %q",
 					ci, content, bi, block, got, want)
 			}
+		}
+	}
+}
+
+func TestBlockRoundTripWithoutFinalNewline(t *testing.T) {
+	t.Parallel()
+
+	block := mustAliasBlock(t, "claude")
+	for _, content := range []string{"export PATH=/bin", "line one\nline two", "crlf\r\nno newline"} {
+		applied, err := ApplyBlock([]byte(content), block)
+		if err != nil {
+			t.Fatalf("ApplyBlock(%q): %v", content, err)
+		}
+		if !HasBlock(applied) {
+			t.Fatalf("ApplyBlock(%q) has no block", content)
+		}
+		got, err := RemoveBlock(applied)
+		if err != nil {
+			t.Fatalf("RemoveBlock(%q): %v", content, err)
+		}
+		if string(got) != content {
+			t.Errorf("round trip without final newline for %q = %q, want exact original", content, got)
 		}
 	}
 }
@@ -482,9 +496,6 @@ func FuzzBlockRoundTrip(f *testing.F) {
 			t.Fatalf("RemoveBlock after ApplyBlock: %v", err)
 		}
 		want := append([]byte(nil), content...)
-		if len(want) > 0 && want[len(want)-1] != '\n' {
-			want = append(want, '\n')
-		}
 		if !bytes.Equal(got, want) {
 			t.Fatalf("round trip failed: content %q, block %q, got %q, want %q", content, block, got, want)
 		}
@@ -500,9 +511,54 @@ func ExampleAliasBlock() {
 	fmt.Print(block)
 	// Output:
 	// # >>> crucible >>>
-	// if [[ $- == *i* ]]; then
-	//   alias claude='crucible run claude'
-	//   alias hermes='crucible run hermes'
-	// fi
+	// alias claude='crucible run claude'
+	// alias hermes='crucible run hermes'
 	// # <<< crucible <<<
+}
+
+func TestBashrcSourcesAliases(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		rc   string
+		want bool
+	}{
+		{"plain dot", ". ~/.bash_aliases\n", true},
+		{"source", "source ~/.bash_aliases\n", true},
+		{"guarded and", "[ -f ~/.bash_aliases ] && . ~/.bash_aliases\n", true},
+		{"debian block", "if [ -f ~/.bash_aliases ]; then\n    . ~/.bash_aliases\nfi\n", true},
+		{"debian one line", "if [ -f ~/.bash_aliases ]; then . ~/.bash_aliases; fi\n", true},
+		{"home variable", ". $HOME/.bash_aliases\n", true},
+		{"quoted home", "source \"$HOME/.bash_aliases\"\n", true},
+		{"braced home", "source \"${HOME}/.bash_aliases\"\n", true},
+		{"guarded home", "[ -f \"$HOME/.bash_aliases\" ] && source \"$HOME/.bash_aliases\"\n", true},
+		{"commented hash", "# . ~/.bash_aliases\n", false},
+		{"commented indented", "   # source ~/.bash_aliases\n", false},
+		{"inline comment", "echo hi # . ~/.bash_aliases\n", false},
+		{"other file", ". ~/.profile\n", false},
+		{"source without path", "source\n", false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := BashrcSourcesAliases([]byte(tt.rc)); got != tt.want {
+				t.Errorf("BashrcSourcesAliases(%q) = %v, want %v", tt.rc, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBashAliasTarget(t *testing.T) {
+	t.Parallel()
+	home := "/home/tester"
+	if got := BashAliasTarget(home, []byte("source ~/.bash_aliases\n")); got != home+"/.bash_aliases" {
+		t.Errorf("BashAliasTarget sourcing = %q", got)
+	}
+	if got := BashAliasTarget(home, []byte("export PATH=/bin\n")); got != home+"/.bashrc" {
+		t.Errorf("BashAliasTarget plain = %q", got)
+	}
+	if got := BashAliasTarget(home, []byte("# . ~/.bash_aliases\n")); got != home+"/.bashrc" {
+		t.Errorf("BashAliasTarget commented = %q", got)
+	}
 }

@@ -20,13 +20,27 @@ type State struct {
 	Harnesses map[string]*Record `json:"harnesses"`
 }
 
-// Record is the saved state for one harness: one target per settings file.
+// Record is the saved state for one harness: one target per settings file,
+// plus the shell alias block when one was installed.
 type Record struct {
 	Targets map[string]*Target `json:"targets"`
+	// Alias records the shell rc file and baseline for crucible's alias block.
+	Alias *AliasTarget `json:"alias,omitempty"`
 	// Reformat is a planning hint, not saved state: the preview should say the
 	// file will be re-indented because the user's formatting changes outside
 	// crucible's groups.
 	Reformat bool `json:"-"`
+}
+
+// AliasTarget records one shell rc file crucible edited to install its alias
+// block. It keeps the same before/after hashes and backup as a settings target
+// so remove can restore the file byte for byte.
+type AliasTarget struct {
+	Path          string `json:"path"`
+	ExistedBefore bool   `json:"existed_before"`
+	BeforeSHA256  string `json:"before_sha256,omitempty"`
+	AfterSHA256   string `json:"after_sha256"`
+	BackupPath    string `json:"backup_path,omitempty"`
 }
 
 // Target records one settings file that crucible changed.
@@ -49,10 +63,63 @@ type Target struct {
 	CreatedHooksObject bool `json:"created_hooks_object"`
 	// CreatedEventGroups lists the event arrays crucible created.
 	CreatedEventGroups []string `json:"created_event_groups,omitempty"`
+	// CreatedParentDir says crucible created the settings file's parent folder
+	// (for example ~/.claude). Remove deletes it again when it is empty.
+	CreatedParentDir bool `json:"created_parent_dir,omitempty"`
+	// Route records the base-URL setting crucible added, if any.
+	Route *Route `json:"route,omitempty"`
 	// Answers records the choices the user made.
 	Answers Answers `json:"answers"`
 	// At is when the target was recorded.
 	At time.Time `json:"at"`
+}
+
+// Route records the env settings crucible added: either the legacy single
+// ANTHROPIC_BASE_URL setting (Key/Value) or the proxy route key set (Mode
+// "proxy" and Keys). It keeps its own before/after hashes and backup so
+// `crucible route claude off` can restore the file byte for byte when the
+// setting was the only change.
+type Route struct {
+	// Mode is "proxy" for the HTTPS_PROXY/NODE_EXTRA_CA_CERTS/NO_PROXY route.
+	// Empty with Key/Value means the legacy base-URL route.
+	Mode  string            `json:"mode,omitempty"`
+	Keys  map[string]string `json:"keys,omitempty"`
+	Key   string            `json:"key,omitempty"`
+	Value string            `json:"value,omitempty"`
+
+	ExistedBefore bool   `json:"existed_before"`
+	BeforeSHA256  string `json:"before_sha256,omitempty"`
+	AfterSHA256   string `json:"after_sha256"`
+	BackupPath    string `json:"backup_path,omitempty"`
+	CreatedEnv    bool   `json:"created_env"`
+}
+
+// ProxyRouteMode is the Mode value for a proxy route record.
+const ProxyRouteMode = "proxy"
+
+// IsProxy reports whether the route is the proxy key set.
+func (r *Route) IsProxy() bool {
+	return r != nil && (r.Mode == ProxyRouteMode || len(r.Keys) > 0)
+}
+
+// Settings returns a copy of the env keys this route owns and the values it
+// wrote. Legacy single-key records are returned as a one-key map.
+func (r *Route) Settings() map[string]string {
+	if r == nil {
+		return nil
+	}
+	out := make(map[string]string, len(r.Keys)+1)
+	for k, v := range r.Keys {
+		out[k] = v
+	}
+	if r.Key != "" {
+		out[r.Key] = r.Value
+	}
+	if len(out) == 0 && r.Value != "" {
+		// A hand-edited/old record with only Value is the base URL route.
+		out[BaseURLKey] = r.Value
+	}
+	return out
 }
 
 // Entry is one hook entry crucible added to a settings file.
@@ -66,6 +133,14 @@ type Entry struct {
 // Answers records the user's choices for one harness.
 type Answers struct {
 	Hooks bool `json:"hooks"`
+	// BaseURL, when set, is the legacy relay Anthropic base URL to write to
+	// env.ANTHROPIC_BASE_URL. Empty means no base-URL routing.
+	BaseURL string `json:"base_url,omitempty"`
+	// RouteMode "proxy" selects the proxy route keys. ProxyURL and CAPath
+	// are written with the absolute CA path.
+	RouteMode string `json:"route_mode,omitempty"`
+	ProxyURL  string `json:"proxy_url,omitempty"`
+	CAPath    string `json:"ca_path,omitempty"`
 }
 
 // LoadState reads harnesses.json. A missing file is an empty state.
@@ -160,6 +235,45 @@ func (s *State) PutRecord(name string, record Record) {
 		clone := *target
 		rec.Targets[path] = &clone
 	}
+	if record.Alias != nil {
+		clone := *record.Alias
+		rec.Alias = &clone
+	}
+}
+
+// Alias returns a copy of the saved shell alias target for one harness, if any.
+func (s *State) Alias(name string) *AliasTarget {
+	rec := s.Harnesses[name]
+	if rec == nil || rec.Alias == nil {
+		return nil
+	}
+	clone := *rec.Alias
+	return &clone
+}
+
+// SetAlias stores or clears the shell alias target for one harness. Clearing
+// removes the harness record when it has no settings targets left either.
+func (s *State) SetAlias(name string, alias *AliasTarget) {
+	if s.Harnesses == nil {
+		s.Harnesses = map[string]*Record{}
+	}
+	rec := s.Harnesses[name]
+	if alias == nil {
+		if rec == nil {
+			return
+		}
+		rec.Alias = nil
+		if len(rec.Targets) == 0 {
+			delete(s.Harnesses, name)
+		}
+		return
+	}
+	if rec == nil {
+		rec = &Record{Targets: map[string]*Target{}}
+		s.Harnesses[name] = rec
+	}
+	clone := *alias
+	rec.Alias = &clone
 }
 
 // DeleteTarget drops one target, and the harness record when it becomes empty.
@@ -169,24 +283,45 @@ func (s *State) DeleteTarget(name, path string) {
 		return
 	}
 	delete(rec.Targets, path)
-	if len(rec.Targets) == 0 {
+	if len(rec.Targets) == 0 && rec.Alias == nil {
 		delete(s.Harnesses, name)
 	}
 }
 
 // ensureStateDir creates crucible's configuration folder with mode 0700. The
-// parent (often ~/.config) is left at the usual mode.
+// parent (often ~/.config) is left at the usual mode. An existing folder is
+// the user's: its mode is never changed, so a folder the user made read-only
+// makes the write fail instead of being silently reopened.
 func ensureStateDir(env Env) error {
 	dir := env.ConfigDir()
 	parent := filepath.Dir(dir)
 	if mkErr := os.MkdirAll(parent, 0o755); mkErr != nil { // #nosec G301 -- standard user config folder.
 		return fmt.Errorf("harness: create %s: %w", parent, mkErr)
 	}
-	if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-		return fmt.Errorf("harness: create state directory %s: %w", dir, mkErr)
+
+	info, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		mkErr := os.Mkdir(dir, 0o700)
+		if mkErr == nil {
+			// Mkdir is subject to the process umask, so tighten a folder
+			// crucible just created. An existing folder is left alone.
+			if chErr := os.Chmod(dir, 0o700); chErr != nil { // #nosec G302 -- 0700 is the required directory mode.
+				return fmt.Errorf("harness: set mode on state directory %s: %w", dir, chErr)
+			}
+			return nil
+		}
+		if !errors.Is(mkErr, fs.ErrExist) {
+			return fmt.Errorf("harness: create state directory %s: %w", dir, mkErr)
+		}
+		// Another process created it between the stat and mkdir; fall through
+		// to the existing-folder checks without changing its mode.
+		info, err = os.Stat(dir)
 	}
-	if chErr := os.Chmod(dir, 0o700); chErr != nil { // #nosec G302 -- 0700 is the required directory mode.
-		return fmt.Errorf("harness: set mode on state directory %s: %w", dir, chErr)
+	if err != nil {
+		return fmt.Errorf("harness: inspect state directory %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("harness: state path %s is not a directory", dir)
 	}
 	return nil
 }

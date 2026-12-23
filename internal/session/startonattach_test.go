@@ -12,11 +12,15 @@ import (
 	"time"
 )
 
-// shortRuntimeDir returns a fresh runtime folder with a short path, so tests
-// with long names do not push a session socket path over the Unix limit.
+// shortRuntimeDir returns a fresh runtime folder with a short path, so tests do
+// not push a session socket path over the Unix limit. It uses /tmp explicitly:
+// os.TempDir follows TMPDIR, which on macOS is a long path.
 func shortRuntimeDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "cr")
+	dir, err := os.MkdirTemp("/tmp", "cr")
+	if err != nil {
+		dir, err = os.MkdirTemp("", "cr")
+	}
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}

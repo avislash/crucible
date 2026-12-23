@@ -29,7 +29,24 @@ var (
 	collectAncestors = Ancestors
 	// writeHookFrame is a seam for tests that need a cut-off frame write.
 	writeHookFrame = WriteHookFrameStarted
+	// dialEvents is a seam for tests that need to count or fail dials.
+	dialEvents = func(ctx context.Context, path string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", path)
+	}
+	// checkRuntimeDir is a seam for tests that need a slow folder check.
+	checkRuntimeDir = CheckRuntimeDir
+	// now is a seam for tests that need to control the late-path clock.
+	now = time.Now
+	// lateGrace is LateGrace, as a variable so tests can widen the window when
+	// they need to observe a late note on a busy machine. Production always
+	// uses LateGrace.
+	lateGrace = LateGrace
 )
+
+// errHookDeadline reports that a step did not finish before the hook's
+// deadline. A hook that hits it leaves no trace.
+var errHookDeadline = errors.New("hook: deadline reached")
 
 // Main runs one hook. It never writes to stdout or stderr and never reports
 // failure: whatever happens, it returns by Deadline, plus LateGrace when it has
@@ -65,20 +82,29 @@ func Main() {
 		Truncated:         truncated,
 	}
 
+	// The folder lookup, its lstat and the peer check must stay inside the
+	// hook's budget too: a stalled filesystem must not push a hook past it.
 	runtimeDir, err := RuntimeDirPath()
 	if err != nil {
 		return
 	}
-	if err := CheckRuntimeDir(runtimeDir); err != nil {
+	if !time.Now().Before(deadlineAt) {
+		return
+	}
+	if err := checkRuntimeDirBefore(runtimeDir, deadlineAt); err != nil {
 		return
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), deadlineAt)
 	defer cancel()
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "unix", EventsSocketPath(runtimeDir))
+	conn, err := dialEvents(ctx, EventsSocketPath(runtimeDir))
 	if err != nil {
-		sendLate(start, LateStageDial)
+		// Only a dial that ran out the deadline is reported as late. A service
+		// that is simply down fails at once; dialing again would be pointless
+		// and would double every hook's connections during an outage.
+		if deadlineReached(ctx, deadlineAt) {
+			sendLate(start, LateStageDial)
+		}
 		return
 	}
 	defer func() { _ = conn.Close() }()
@@ -87,7 +113,10 @@ func Main() {
 	if !ok {
 		return
 	}
-	if err := CheckPeer(uc); err != nil {
+	if !time.Now().Before(deadlineAt) {
+		return
+	}
+	if err := checkPeerBefore(uc, deadlineAt); err != nil {
 		// A listener that fails the peer check never gets a late note either.
 		return
 	}
@@ -98,8 +127,10 @@ func Main() {
 	written, err := writeHookFrame(conn, meta, input)
 	if err != nil {
 		// A frame that was already started and cut off is the service's
-		// "incomplete" loss; only one that wrote nothing gets a late note.
-		if !written {
+		// "incomplete" loss; only a write that never started at the deadline
+		// gets a late note. A write that fails early (a closed socket) leaves
+		// no trace, like an unreachable service.
+		if !written && writeFailedAtDeadline(err, deadlineAt) {
 			sendLate(start, LateStageWrite)
 		}
 		return
@@ -112,22 +143,24 @@ func Main() {
 // FrameLate. It never waits for an ack: any failure, including an unsafe
 // runtime folder or a failed peer check, exits silently.
 func sendLate(start time.Time, stage string) {
-	lateDeadline := start.Add(Deadline + LateGrace)
-	if !time.Now().Before(lateDeadline) {
+	lateDeadline := start.Add(Deadline + lateGrace)
+	if !now().Before(lateDeadline) {
 		return
 	}
 	runtimeDir, err := RuntimeDirPath()
 	if err != nil {
 		return
 	}
-	if err := CheckRuntimeDir(runtimeDir); err != nil {
+	if !now().Before(lateDeadline) {
+		return
+	}
+	if err := checkRuntimeDirBefore(runtimeDir, lateDeadline); err != nil {
 		return
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), lateDeadline)
 	defer cancel()
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "unix", EventsSocketPath(runtimeDir))
+	conn, err := dialEvents(ctx, EventsSocketPath(runtimeDir))
 	if err != nil {
 		return
 	}
@@ -137,7 +170,10 @@ func sendLate(start time.Time, stage string) {
 	if !ok {
 		return
 	}
-	if err := CheckPeer(uc); err != nil {
+	if !now().Before(lateDeadline) {
+		return
+	}
+	if err := checkPeerBefore(uc, lateDeadline); err != nil {
 		return
 	}
 	if err := conn.SetDeadline(lateDeadline); err != nil {
@@ -210,6 +246,72 @@ func readInputBefore(r io.Reader, deadlineAt time.Time) (data []byte, truncated,
 		return got.data, got.truncated, true, false
 	case <-timer.C:
 		return nil, false, false, true
+	}
+}
+
+// deadlineReached reports whether the hook's deadline has passed, either
+// because the dial's context expired or because the wall clock reached it.
+func deadlineReached(ctx context.Context, deadlineAt time.Time) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) || !time.Now().Before(deadlineAt)
+}
+
+// writeFailedAtDeadline reports whether a frame write failed because the hook
+// ran out of time rather than because the connection failed at once.
+func writeFailedAtDeadline(err error, deadlineAt time.Time) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) || !time.Now().Before(deadlineAt)
+}
+
+// checkRuntimeDirBefore runs the runtime-folder safety check in the background
+// and gives up at deadlineAt. A stalled filesystem therefore cannot hold the
+// hook past its budget.
+func checkRuntimeDirBefore(path string, deadlineAt time.Time) error {
+	check := checkRuntimeDir
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = errors.New("hook: runtime folder check panicked")
+			}
+			done <- err
+		}()
+		err = check(path)
+	}()
+
+	timer := time.NewTimer(time.Until(deadlineAt))
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errHookDeadline
+	}
+}
+
+// checkPeerBefore runs the peer-credential check in the background and gives up
+// at deadlineAt. The connection is closed by the caller; the check never blocks
+// the hook past its budget.
+func checkPeerBefore(conn *net.UnixConn, deadlineAt time.Time) error {
+	check := checkPeer
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = errors.New("hook: peer check panicked")
+			}
+			done <- err
+		}()
+		err = check(conn)
+	}()
+
+	timer := time.NewTimer(time.Until(deadlineAt))
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errHookDeadline
 	}
 }
 

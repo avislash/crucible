@@ -24,6 +24,9 @@ type Env struct {
 	// BinaryPath is the absolute path of the running crucible binary, used in
 	// the hook command that adapters install.
 	BinaryPath string
+	// Shell is the user's login shell from $SHELL, used to decide whether the
+	// bash alias file can be offered. Empty means the shell is unknown.
+	Shell string
 	// AllowTemporaryBinary lets tests install from a binary under a temporary
 	// folder or a go-build path. It is deliberately not exposed as a user flag.
 	AllowTemporaryBinary bool
@@ -38,6 +41,7 @@ func DefaultEnv() Env {
 		Home:       home,
 		ConfigHome: os.Getenv("XDG_CONFIG_HOME"),
 		BinaryPath: executablePath(),
+		Shell:      os.Getenv("SHELL"),
 	}
 }
 
@@ -71,6 +75,17 @@ func (e Env) StatePath() string {
 // BackupDir returns the folder setup.Apply writes backups into.
 func (e Env) BackupDir() string {
 	return filepath.Join(e.ConfigDir(), "backups")
+}
+
+// CADir returns the folder holding the local relay CA. It matches
+// relay.CADir(ConfigDir()) without importing the relay package.
+func (e Env) CADir() string {
+	return filepath.Join(e.ConfigDir(), "ca")
+}
+
+// CACertPath returns the local relay CA certificate path.
+func (e Env) CACertPath() string {
+	return filepath.Join(e.CADir(), "ca.crt")
 }
 
 // LockPath returns the file used for the exclusive state lock.

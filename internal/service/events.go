@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,14 +26,11 @@ const (
 	eventBatchSize = 500
 	// eventBatchInterval is the longest an event waits before a drain.
 	eventBatchInterval = 50 * time.Millisecond
-	// followerBuffer bounds the frames queued for one follower. A follower
-	// whose buffer overflows is dropped. It is derived from eventBatchSize so
-	// it can hold at least one whole publish batch plus headroom: publish
-	// queues a batch of up to eventBatchSize events in microseconds without
-	// waiting for the follower, so a buffer smaller than a batch would drop
-	// every follower however fast it reads. The per-follower byte limit is
-	// still the memory bound for a follower that is really stuck.
-	followerBuffer = 2 * eventBatchSize
+	// A follower's queue is bounded by its byte limit, not by a frame count.
+	// publish can queue several batches in microseconds without waiting for
+	// the follower, so a fixed frame buffer could drop a healthy follower that
+	// was simply scheduled a little late. The byte limit remains the memory
+	// bound for a follower that is really stuck.
 	// followerNoticeTimeout bounds writing the final notice to a slow
 	// follower before its connection is closed.
 	followerNoticeTimeout = 100 * time.Millisecond
@@ -75,8 +73,16 @@ var errRequestBytes = errors.New("events: in-flight request bytes limit exceeded
 // validation.
 var convertHook = claude.Convert
 
+// convertTruncatedHook is a seam for tests that need to force the truncated
+// conversion to fail or to return an invalid event.
+var convertTruncatedHook = claude.ConvertTruncated
+
 // encodeQueuedEvent is a seam for the queue-lock test.
 var encodeQueuedEvent = encodeEvent
+
+// testEnqueuePanic is a seam for the enqueue-panic deadlock test. It runs while
+// the queue lock is held.
+var testEnqueuePanic func()
 
 // byteLimiter bounds memory used by request bodies across all connections.
 type byteLimiter struct {
@@ -270,13 +276,17 @@ func newEventQueue(log io.Writer, sink Sink, maxEvents int, maxBytes int64) *eve
 // once and appends it. Assigning the ID here keeps IDs in queue order even when
 // callers race. It never blocks on followers or the store.
 func (q *eventQueue) enqueue(e event.Event) error {
-	q.mu.Lock()
-	e.ID = event.NewID()
-	if err := e.Validate(); err != nil {
-		q.mu.Unlock()
-		return err
+	var validateErr error
+	q.withLock(func() {
+		e.ID = event.NewID()
+		if testEnqueuePanic != nil {
+			testEnqueuePanic()
+		}
+		validateErr = e.Validate()
+	})
+	if validateErr != nil {
+		return validateErr
 	}
-	q.mu.Unlock()
 
 	fullData, err := encodeQueuedEvent(e)
 	if err != nil {
@@ -297,20 +307,29 @@ func (q *eventQueue) enqueue(e event.Event) error {
 		q.logf("events: event %s is too large (%d bytes); sending a placeholder", e.ID, len(fullData))
 	}
 
-	q.mu.Lock()
-	q.pending = append(q.pending, queuedEvent{
-		event:       e,
-		data:        data,
-		size:        size,
-		placeholder: len(fullData) > hook.MaxHookPayload,
+	q.withLock(func() {
+		q.pending = append(q.pending, queuedEvent{
+			event:       e,
+			data:        data,
+			size:        size,
+			placeholder: len(fullData) > hook.MaxHookPayload,
+		})
+		q.pendingBytes += size
+		q.dropOldestLocked()
+		if len(q.pending) >= eventBatchSize {
+			q.notifyLocked()
+		}
 	})
-	q.pendingBytes += size
-	q.dropOldestLocked()
-	if len(q.pending) >= eventBatchSize {
-		q.notifyLocked()
-	}
-	q.mu.Unlock()
 	return nil
+}
+
+// withLock runs f under the queue lock and always releases the lock, including
+// when f panics. The panic still propagates to the caller's recover handler,
+// which is then free to take the lock itself.
+func (q *eventQueue) withLock(f func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	f()
 }
 
 // dropOldestLocked discards the oldest pending events when the queue is over
@@ -389,6 +408,66 @@ func gapEvent(g gapRecord) event.Event {
 			"reason":  g.reason,
 		},
 	}
+}
+
+// repairGapEvent makes a gap event built from bad metadata valid while keeping
+// its loss count and time range. It is used only after validation failed.
+func repairGapEvent(ge event.Event) event.Event {
+	if ge.V != event.Version {
+		ge.V = event.Version
+	}
+	if ge.Kind != event.KindGap {
+		ge.Kind = event.KindGap
+	}
+	if !strings.HasPrefix(ge.ID, "evt_") || len(ge.ID) != len("evt_")+26 {
+		ge.ID = event.NewID()
+	}
+	if ge.TS.IsZero() {
+		ge.TS = event.NewTimestamp(time.Now())
+	}
+	if ge.Machine == "" {
+		ge.Machine = "unknown"
+	}
+	if ge.Harness == "" {
+		ge.Harness = "crucible"
+	}
+	if ge.Source == "" {
+		ge.Source = "crucible"
+	}
+	if ge.Session != "" && !validGapSession(ge.Session) {
+		// A gap is allowed to be sessionless when the losses cannot be
+		// attributed, so dropping an invalid session is safe.
+		ge.Session = ""
+	}
+	if ge.Data == nil {
+		ge.Data = map[string]any{}
+	}
+	if reason, ok := ge.Data["reason"].(string); !ok || !event.ValidGapReason(reason) {
+		ge.Data["reason"] = "rejected"
+	}
+	return ge
+}
+
+// validGapSession reports whether s is a well-formed crucible or Claude
+// session identifier.
+func validGapSession(s string) bool {
+	switch {
+	case strings.HasPrefix(s, "cs_"):
+		return event.ValidCrucibleID(strings.TrimPrefix(s, "cs_"))
+	case strings.HasPrefix(s, "cc_"):
+		return event.ValidClaudeSessionID(strings.TrimPrefix(s, "cc_"))
+	default:
+		return false
+	}
+}
+
+// fallbackMachine keeps a repaired gap valid when the source event had no
+// machine name.
+func fallbackMachine(machine string) string {
+	if machine == "" {
+		return "unknown"
+	}
+	return machine
 }
 
 func (q *eventQueue) notifyLocked() {
@@ -493,8 +572,20 @@ func (q *eventQueue) flush(ctx context.Context) {
 		for _, g := range gaps {
 			ge := gapEvent(g)
 			if err := ge.Validate(); err != nil {
+				// A gap record built from bad metadata must not silently
+				// vanish: repair the fields validation rejects, keeping the
+				// loss count and time range.
 				q.logf("events: invalid gap event: %v", err)
-				continue
+				ge = repairGapEvent(ge)
+				if err := ge.Validate(); err != nil {
+					q.logf("events: cannot repair gap event: %v", err)
+					// Last resort: fold the loss into the rejected gap so it
+					// is still reported on a later flush.
+					q.mu.Lock()
+					q.rejectedGap.addLoss("rejected", ge.TS.Time, fallbackMachine(ge.Machine), "")
+					q.mu.Unlock()
+					continue
+				}
 			}
 			data, err := encodeQueuedEvent(ge)
 			if err != nil {
@@ -605,7 +696,9 @@ type frame struct {
 // follower is one live `crucible events --follow` connection.
 type follower struct {
 	conn         followerConn
-	send         chan frame
+	mu           sync.Mutex
+	queue        []frame
+	wake         chan struct{}
 	writeMu      sync.Mutex
 	dropped      atomic.Bool
 	shuttingDown atomic.Bool
@@ -626,36 +719,58 @@ func newFollower(conn followerConn, byteLimit int64) *follower {
 	}
 	return &follower{
 		conn:      conn,
-		send:      make(chan frame, followerBuffer),
+		wake:      make(chan struct{}, 1),
 		byteLimit: byteLimit,
 		done:      make(chan struct{}),
 	}
 }
 
-// trySend queues one frame if the follower is under its frame count and byte
-// budget. It never blocks.
+// trySend queues one frame if the follower is under its byte budget. It never
+// blocks and is not limited by a frame count, so a short burst of batches
+// cannot drop a follower that is keeping up.
 func (f *follower) trySend(op byte, payload []byte) bool {
 	n := int64(len(payload))
 	if f.queuedBytes.Add(n) > f.byteLimit {
 		f.queuedBytes.Add(-n)
 		return false
 	}
+	f.mu.Lock()
+	f.queue = append(f.queue, frame{op: op, payload: payload})
+	f.mu.Unlock()
 	select {
-	case f.send <- frame{op: op, payload: payload}:
-		return true
+	case f.wake <- struct{}{}:
 	default:
-		f.queuedBytes.Add(-n)
-		return false
 	}
+	return true
 }
 
-// run writes frames until the follower is stopped.
+// run writes queued frames until the follower is stopped.
 func (f *follower) run() {
 	for {
 		select {
 		case <-f.done:
 			return
-		case fr := <-f.send:
+		case <-f.wake:
+		}
+
+		for {
+			select {
+			case <-f.done:
+				return
+			default:
+			}
+
+			f.mu.Lock()
+			if len(f.queue) == 0 {
+				f.queue = nil
+				f.mu.Unlock()
+				break
+			}
+			fr := f.queue[0]
+			f.queue[0] = frame{}
+			f.queue = f.queue[1:]
+			f.mu.Unlock()
+
 			err := f.write(fr.op, fr.payload)
 			f.queuedBytes.Add(-int64(len(fr.payload)))
 			if err != nil {
@@ -739,7 +854,7 @@ func (s *Service) handleEventsConn(ctx context.Context, conn net.Conn, q *eventQ
 		return
 	}
 
-	op, payload, reserved, started, err := hook.ReadFrameChunked(conn, hook.MaxHookPayload, requestLimitThreshold, requestChunkSize, func(n int64) error {
+	op, payload, reserved, started, err := hook.ReadFrameChunkedByOp(conn, eventsMaxPayload, requestLimitThreshold, requestChunkSize, func(n int64) error {
 		if !s.requestBytes.acquire(n) {
 			return errRequestBytes
 		}
@@ -753,6 +868,10 @@ func (s *Service) handleEventsConn(ctx context.Context, conn net.Conn, q *eventQ
 		case errors.Is(err, errRequestBytes) && op == hook.FrameHook:
 			q.addLimitRefusal(s.machine, time.Now())
 			s.logf("events: refused hook over the in-flight byte limit")
+		case op == hook.FrameLate && errors.Is(err, hook.ErrFrameTooLarge):
+			// The frame type's cap is checked from the header, so an oversized
+			// late note is refused before its body is read.
+			s.logf("events: late note too large")
 		case started && op == hook.FrameHook && !errors.Is(err, hook.ErrFrameTooLarge):
 			// The hook started a frame but its deadline cut the write short.
 			// Record one loss so it is not silent; a connection that sent no
@@ -800,6 +919,15 @@ func (s *Service) handleEventsConn(ctx context.Context, conn net.Conn, q *eventQ
 		s.requestBytes.release(reserved)
 		s.logf("events: unknown frame op %d", op)
 	}
+}
+
+// eventsMaxPayload returns the payload cap for one frame type. A late note is
+// tiny, so its limit is applied from the header rather than after a full read.
+func eventsMaxPayload(op byte) uint32 {
+	if op == hook.FrameLate {
+		return hook.MaxLatePayload
+	}
+	return hook.MaxHookPayload
 }
 
 // handleLate records one late note as a gap. Nothing is acked: the hook does not
@@ -962,7 +1090,7 @@ func (s *Service) processTruncatedHook(raw []byte, meta hook.Payload, hookTime t
 		harnessPID = s.harnessPID(meta.CrucibleSessionID)
 	}
 
-	result, err := claude.ConvertTruncated(raw, claudeSessionID, hookName, claude.Context{
+	result, err := convertTruncatedHook(raw, claudeSessionID, hookName, claude.Context{
 		CrucibleSessionID: meta.CrucibleSessionID,
 		HarnessPID:        harnessPID,
 		Ancestors:         meta.Ancestors,

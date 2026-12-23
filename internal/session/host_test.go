@@ -167,20 +167,24 @@ func TestAttachTriggersRedraw(t *testing.T) {
 // exits immediately after Host returns, as the real session-host does. The
 // view must still receive the harness's final output and exit code.
 func TestHolderProcessDeliversExitFrame(t *testing.T) {
-	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+	// Two race-instrumented processes start here (the holder and its harness),
+	// so the fixed testTimeout is too tight when the machine is loaded.
+	const startupTimeout = 15 * time.Second
+
+	runtimeDir := shortRuntimeDir(t)
 	id, err := NewID()
 	if err != nil {
 		t.Fatalf("NewID: %v", err)
 	}
 
 	holder := startHolderProcess(t, runtimeDir, id, "exit", t.TempDir(), "CRUCIBLE_TEST_EXIT=5")
-	waitForPath(t, metaPath(runtimeDir, id))
+	waitForPathWithin(t, metaPath(runtimeDir, id), startupTimeout)
 
 	v := startAttach(t, SocketPath(runtimeDir, id), Size{Cols: 80, Rows: 24}, nil)
-	v.out.waitFor(t, "READY", testTimeout)
+	v.out.waitFor(t, "READY", startupTimeout)
 	v.in.send(t, "\n")
 
-	res := v.wait(t, 10*time.Second)
+	res := v.wait(t, startupTimeout)
 	if res.err != nil {
 		t.Fatalf("Attach error: %v", res.err)
 	}
@@ -191,13 +195,36 @@ func TestHolderProcessDeliversExitFrame(t *testing.T) {
 		t.Errorf("final output was lost when the holder process exited:\n%s", v.out.String())
 	}
 
-	err = holder.wait(t, 10*time.Second)
+	err = holder.wait(t, startupTimeout)
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
 		t.Fatalf("holder exit error = %v, want exit status 5", err)
 	}
 	if exitErr.ExitCode() != 5 {
 		t.Errorf("holder exit code = %d, want 5", exitErr.ExitCode())
+	}
+}
+
+// TestMetadataImpliesBoundSocket checks the ordering invariant behind session
+// discovery: a session that appears in the metadata listing must already have
+// its socket bound. Otherwise a client that reads the metadata and dials races
+// the listener and fails with "no such file or directory". Host used to publish
+// the metadata before binding, which made TestHolderProcessDeliversExitFrame
+// fail about once in 200 runs under the race detector.
+func TestMetadataImpliesBoundSocket(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		spec := harnessSpec(t, "exit", Size{Cols: 80, Rows: 24})
+		// StartOnAttach keeps the socket and metadata in place until a view
+		// connects, so the check below does not race the harness exiting.
+		spec.StartOnAttach = true
+		h := startHostIn(t, shortRuntimeDir(t), spec) // waits for the metadata
+
+		conn, err := (&net.Dialer{}).DialContext(context.Background(), "unix", h.sockPath)
+		if err != nil {
+			t.Fatalf("iteration %d: metadata was published before the socket was bound: %v", i, err)
+		}
+		_ = conn.Close()
+		h.cancel()
 	}
 }
 
@@ -211,11 +238,7 @@ func TestExitFrameReachesEveryViewWhenOneIsStuck(t *testing.T) {
 			spec := harnessSpec(t, "flood", Size{Cols: 80, Rows: 24}, "CRUCIBLE_TEST_EXIT=7")
 			// Keep the runtime path short: the subtest name is long enough
 			// to push a session socket path over the Unix limit.
-			runtimeDir, err := os.MkdirTemp("", "cr")
-			if err != nil {
-				t.Fatalf("MkdirTemp: %v", err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+			runtimeDir := shortRuntimeDir(t)
 			h := startHostIn(t, runtimeDir, spec)
 
 			stuck := dialRaw(t, h.sockPath)

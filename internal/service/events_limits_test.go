@@ -311,20 +311,10 @@ func TestFollowerByteLimitDeliversSmallEvent(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	raw := []byte(`{"session_id":"00000000-0000-4000-8000-000000000000","hook_event_name":"UserPromptSubmit","prompt":"` +
 		strings.Repeat("a", 2048) + `"}`)
-	sendHook(t, runtimeDir, hook.Payload{}, raw)
-
-	op, payload := readFollowerFrame(t, follow)
-	if op != hook.FrameEvent {
-		t.Fatalf("frame op = %d, want event", op)
-	}
-	var ev event.Event
-	if err := json.Unmarshal(payload, &ev); err != nil {
-		t.Fatalf("decode event: %v", err)
-	}
+	ev := sendHookUntilFollowed(t, runtimeDir, hook.Payload{}, raw, follow)
 	if got, _ := ev.Data["prompt"].(string); got != strings.Repeat("a", 2048) {
 		t.Errorf("prompt length = %d, want 2048", len(got))
 	}
@@ -354,6 +344,12 @@ func TestFollowerByteLimitDropsSecondMaxFrame(t *testing.T) {
 	if f.trySend(hook.FrameEvent, payload) {
 		t.Fatal("second maximum frame was accepted past the follower byte limit")
 	}
+}
+
+// latencyChecksEnabled gates wall-clock bounds that are only meaningful on an
+// unloaded machine. Set CRUCIBLE_LATENCY_TESTS=1 to run them.
+func latencyChecksEnabled() bool {
+	return os.Getenv("CRUCIBLE_LATENCY_TESTS") == "1"
 }
 
 func sendHookDuration(t *testing.T, runtimeDir string, meta hook.Payload, raw []byte) time.Duration {
@@ -404,15 +400,28 @@ func TestHookAckDoesNotWaitForConversion(t *testing.T) {
 
 	raw := []byte(`{"session_id":"00000000-0000-4000-8000-000000000000","hook_event_name":"UserPromptSubmit","prompt":"` +
 		strings.Repeat("a", 4<<20) + `"}`)
-	elapsed := sendHookDuration(t, runtimeDir, hook.Payload{}, raw)
-	if elapsed > 200*time.Millisecond {
-		t.Errorf("hook ack took %v while conversion was blocked", elapsed)
-	}
+	acked := make(chan error, 1)
+	go func() {
+		acked <- sendHookResult(runtimeDir, hook.Payload{}, raw)
+	}()
 
 	select {
 	case <-started:
 	case <-time.After(testTimeout):
 		t.Fatal("conversion did not start")
+	}
+
+	// The hook must be acked while conversion is still blocked. The release
+	// is held until after the ack is observed, so an implementation that waits
+	// for conversion fails by timing out rather than by exceeding a tight
+	// wall-clock bound.
+	select {
+	case err := <-acked:
+		if err != nil {
+			t.Fatalf("hook ack while conversion was blocked: %v", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("hook was not acked while conversion was blocked")
 	}
 	releaseOnce.Do(func() { close(release) })
 
@@ -430,12 +439,16 @@ func TestLargeEventOrderAndIDs(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Confirm the follower is registered before measuring the large event's
+	// ack. The probe event is discarded; the real sequence follows.
+	sendHookUntilFollowed(t, runtimeDir, hook.Payload{}, loadHookFixture(t, "session_start.json"), follow)
 
 	bigPrompt := strings.Repeat("a", 4<<20)
 	bigRaw := []byte(`{"session_id":"00000000-0000-4000-8000-000000000000","hook_event_name":"UserPromptSubmit","prompt":"` +
 		bigPrompt + `"}`)
-	if elapsed := sendHookDuration(t, runtimeDir, hook.Payload{}, bigRaw); elapsed > 200*time.Millisecond {
+	// The latency bound is opt-in: on a loaded machine the ack time depends on
+	// scheduling, while the ordering and ID checks below are the real contract.
+	if elapsed := sendHookDuration(t, runtimeDir, hook.Payload{}, bigRaw); latencyChecksEnabled() && elapsed > 200*time.Millisecond {
 		t.Errorf("large hook ack took %v", elapsed)
 	}
 	sendHook(t, runtimeDir, hook.Payload{}, loadHookFixture(t, "session_start.json"))
@@ -548,10 +561,12 @@ func TestServiceClampsHookTime(t *testing.T) {
 
 	old := time.Now().Add(-time.Hour)
 	oldMeta := hook.Payload{Time: old.UTC().Format(time.RFC3339Nano)}
+	before := time.Now()
 	sendHook(t, runtimeDir, oldMeta, loadHookFixture(t, "session_start.json"))
 	clamped := sink.waitFor(t, 1)[0]
-	if age := time.Since(clamped.TS.Time); age < 0 || age > 5*time.Second {
-		t.Errorf("clamped ts = %v (%v ago), want the service clock", clamped.TS.Time, age)
+	after := time.Now()
+	if clamped.TS.Before(before.Add(-time.Second)) || clamped.TS.After(after.Add(time.Second)) {
+		t.Errorf("clamped ts = %v, want the service clock between %v and %v", clamped.TS.Time, before, after)
 	}
 	if got := clamped.Data["hook_time"]; got != oldMeta.Time {
 		t.Errorf("hook_time = %v, want the original %q", got, oldMeta.Time)
@@ -686,7 +701,7 @@ func TestQueueGapMergesAndCountsAllLosses(t *testing.T) {
 func TestTinyHookIsExemptFromInFlightLimit(t *testing.T) {
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
 	sink := &recordingSink{}
-	startTestService(t, runtimeDir, func(cfg *Config) {
+	svc := startTestService(t, runtimeDir, func(cfg *Config) {
 		// The two stalled frames below hold this entire budget: each sends
 		// one 64 KiB chunk and stalls while the server reserves the next one,
 		// so each holds 128 KiB and together they hold 256 KiB.
@@ -705,7 +720,21 @@ func TestTinyHookIsExemptFromInFlightLimit(t *testing.T) {
 		}
 		stalled = append(stalled, conn)
 	}
-	time.Sleep(100 * time.Millisecond)
+
+	// Wait for both handlers to reserve their two chunks rather than sleeping.
+	deadline := time.Now().Add(testTimeout)
+	for {
+		svc.requestBytes.mu.Lock()
+		used := svc.requestBytes.used
+		svc.requestBytes.mu.Unlock()
+		if used == 256<<10 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("in-flight bytes = %d, want %d", used, 256<<10)
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	// The budget is full, but this hook is below requestLimitThreshold and
 	// must bypass the limiter. With the threshold changed to 0 it would be
@@ -873,7 +902,7 @@ func TestQueueDoesNotEncodeUnderLock(t *testing.T) {
 	}()
 	select {
 	case <-added:
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(testTimeout):
 		t.Fatal("queue lock was held while JSON-encoding an event")
 	}
 	releaseOnce.Do(func() { close(release) })
@@ -977,6 +1006,257 @@ func TestQueueGapIDMatchesPlacement(t *testing.T) {
 			t.Errorf("gap reused a survivor's ID %q", gap.ID)
 		}
 	}
+}
+
+// TestInvalidGapEventIsRepairedNotDropped checks that a gap record whose
+// metadata fails validation is repaired and stored, not silently discarded.
+func TestInvalidGapEventIsRepairedNotDropped(t *testing.T) {
+	sink := &recordingSink{}
+	q := newEventQueue(io.Discard, sink, 0, 0)
+	now := time.Now()
+	q.mu.Lock()
+	q.queueGap = gapRecord{
+		reason:  "bogus",
+		count:   7,
+		first:   now.Add(-time.Minute),
+		last:    now,
+		session: "not-a-session",
+		machine: "",
+		harness: "",
+		source:  "",
+	}
+	q.mu.Unlock()
+
+	q.flush(context.Background())
+
+	events := sink.all()
+	if len(events) != 1 {
+		t.Fatalf("sink received %d events, want one repaired gap", len(events))
+	}
+	gap := events[0]
+	if gap.Kind != event.KindGap {
+		t.Fatalf("kind = %q, want gap", gap.Kind)
+	}
+	if got := gap.Data["dropped"]; got != 7 {
+		t.Errorf("gap dropped = %v, want 7 (the loss must survive repair)", got)
+	}
+	reason, _ := gap.Data["reason"].(string)
+	if !event.ValidGapReason(reason) {
+		t.Errorf("gap reason = %q, want a valid reason", reason)
+	}
+	if gap.Machine != "unknown" {
+		t.Errorf("gap machine = %q, want unknown", gap.Machine)
+	}
+	if gap.Session != "" {
+		t.Errorf("gap session = %q, want empty after an invalid session", gap.Session)
+	}
+	if gap.Harness != "crucible" || gap.Source != "crucible" {
+		t.Errorf("gap harness/source = %q/%q, want crucible/crucible", gap.Harness, gap.Source)
+	}
+	wantFrom := event.NewTimestamp(now.Add(-time.Minute))
+	from, ok := gap.Data["from"].(event.Timestamp)
+	if !ok || !from.Equal(wantFrom.Time) {
+		t.Errorf("gap from = %v, want the original first time %v", gap.Data["from"], wantFrom)
+	}
+}
+
+// gatedConn blocks its first write until gate is closed, so a follower's writer
+// can be held while several publish batches queue behind it.
+type gatedConn struct {
+	net.Conn
+	gate chan struct{}
+	once sync.Once
+}
+
+func (c *gatedConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { <-c.gate })
+	return c.Conn.Write(p)
+}
+
+// TestFollowerSurvivesBackToBackBatches checks that several full batches
+// published back to back cannot drop a follower that is keeping up. The old
+// fixed frame buffer of 1,000 frames dropped it on the third batch.
+func TestFollowerSurvivesBackToBackBatches(t *testing.T) {
+	q := newEventQueue(io.Discard, discardSink{}, 0, 0)
+
+	server, client := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	gate := make(chan struct{})
+	f := newFollower(&gatedConn{Conn: server, gate: gate}, 0)
+	q.addFollower(f)
+	go f.run()
+	t.Cleanup(f.stop)
+
+	batch := make([]queuedEvent, eventBatchSize)
+	for i := range batch {
+		ev := testEvent(map[string]any{"seq": i})
+		ev.ID = fmt.Sprintf("event-%04d", i)
+		data, err := encodeEvent(ev)
+		if err != nil {
+			t.Fatalf("encodeEvent(%d): %v", i, err)
+		}
+		batch[i] = queuedEvent{event: ev, data: data}
+	}
+
+	// Three batches, 1,500 events, queued while the follower's writer is held.
+	for i := 0; i < 3; i++ {
+		q.publish(batch)
+	}
+
+	q.mu.Lock()
+	remaining := len(q.followers)
+	q.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("followers after back-to-back batches = %d, want 1", remaining)
+	}
+	if f.dropped.Load() {
+		t.Fatal("a healthy follower was dropped by back-to-back batches")
+	}
+
+	close(gate)
+	for i := 0; i < 3*eventBatchSize; i++ {
+		op, payload := readFollowerFrame(t, client)
+		if op != hook.FrameEvent {
+			t.Fatalf("frame %d op = %d, want event", i, op)
+		}
+		var ev event.Event
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			t.Fatalf("decode event %d: %v", i, err)
+		}
+		if want := fmt.Sprintf("event-%04d", i%eventBatchSize); ev.ID != want {
+			t.Fatalf("event %d id = %q, want %q", i, ev.ID, want)
+		}
+	}
+}
+
+// TestEnqueuePanicReleasesQueueLock checks that a panic inside enqueue's locked
+// region releases the queue lock, so the recover handler's addRejected call
+// cannot deadlock.
+func TestEnqueuePanicReleasesQueueLock(t *testing.T) {
+	q := newEventQueue(io.Discard, discardSink{}, 0, 0)
+
+	original := testEnqueuePanic
+	testEnqueuePanic = func() { panic("test enqueue panic") }
+	t.Cleanup(func() { testEnqueuePanic = original })
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("enqueue did not panic")
+			}
+		}()
+		_ = q.enqueue(testEvent(map[string]any{"prompt": "x"}))
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		q.addRejected("laptop", time.Now())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("queue lock remained held after a panic in enqueue")
+	}
+}
+
+// TestFinalFlushStoresShutdownGap checks that the queue's shutdown flush stores
+// a shutdown gap recorded while the service was stopping.
+func TestFinalFlushStoresShutdownGap(t *testing.T) {
+	sink := &recordingSink{}
+	q := newEventQueue(io.Discard, sink, 0, 0)
+	q.addShutdown("laptop", time.Now())
+	// run waits for the worker before its final flush; no worker runs here.
+	close(q.workerDone)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		q.run(ctx)
+		close(done)
+	}()
+	cancel()
+
+	select {
+	case <-q.flushDone:
+	case <-time.After(testTimeout):
+		t.Fatal("queue did not perform its final flush")
+	}
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("queue run did not return")
+	}
+
+	events := sink.all()
+	if len(events) != 1 {
+		t.Fatalf("sink received %d events, want one shutdown gap", len(events))
+	}
+	assertGap(t, events[0], "shutdown", 1)
+}
+
+// TestTruncatedConversionFailureRecordsGap checks the rejected path when the
+// truncated conversion itself fails.
+func TestTruncatedConversionFailureRecordsGap(t *testing.T) {
+	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+	sink := &recordingSink{}
+	log := &recordingLog{}
+
+	original := convertTruncatedHook
+	convertTruncatedHook = func([]byte, string, string, claude.Context) (claude.Result, error) {
+		return claude.Result{HookEventName: "SessionStart"}, errors.New("bad truncated input")
+	}
+	t.Cleanup(func() { convertTruncatedHook = original })
+
+	startTestService(t, runtimeDir, func(cfg *Config) {
+		cfg.Sink = sink
+		cfg.Log = log
+	})
+
+	raw := []byte(`{"session_id":"00000000-0000-4000-8000-000000000000","hook_event_name":"SessionStart"`)
+	sendHook(t, runtimeDir, hook.Payload{Truncated: true}, raw)
+
+	gap := sink.waitFor(t, 1)[0]
+	assertGap(t, gap, "rejected", 1)
+	waitForLog(t, log, "truncated")
+}
+
+// TestTruncatedInvalidEventRecordsGap checks the rejected path when the
+// truncated conversion returns an event that fails validation.
+func TestTruncatedInvalidEventRecordsGap(t *testing.T) {
+	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+	sink := &recordingSink{}
+	log := &recordingLog{}
+
+	original := convertTruncatedHook
+	convertTruncatedHook = func([]byte, string, string, claude.Context) (claude.Result, error) {
+		return claude.Result{
+			HookEventName: "SessionStart",
+			Event: &event.Event{
+				V:       event.Version,
+				TS:      event.NewTimestamp(time.Now()),
+				Machine: "laptop",
+				Session: "", // invalid on purpose
+				Harness: "claude-code",
+				Kind:    event.KindSessionStart,
+				Source:  "claude",
+				Data:    map[string]any{"cwd": "/home/user/project"},
+			},
+		}, nil
+	}
+	t.Cleanup(func() { convertTruncatedHook = original })
+
+	startTestService(t, runtimeDir, func(cfg *Config) {
+		cfg.Sink = sink
+		cfg.Log = log
+	})
+
+	raw := []byte(`{"session_id":"00000000-0000-4000-8000-000000000000","hook_event_name":"SessionStart"`)
+	sendHook(t, runtimeDir, hook.Payload{Truncated: true}, raw)
+
+	gap := sink.waitFor(t, 1)[0]
+	assertGap(t, gap, "rejected", 1)
+	waitForLog(t, log, "invalid truncated")
 }
 
 func TestServiceCapsLongPlainTarget(t *testing.T) {

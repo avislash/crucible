@@ -187,10 +187,13 @@ func followEvents(parent context.Context, out, errOut io.Writer, asJSON, all boo
 			}
 			if errors.Is(err, errFollowDial) {
 				// A non-"service is down" dial error is retried with backoff;
-				// print it once per outage so it is not silent.
+				// print it once per outage so it is not silent. Remember that
+				// an outage was announced so a later successful connection
+				// reports the reconnect like any other outage.
 				if !dialErrorShown {
 					_, _ = fmt.Fprintf(errOut, "crucible: %v\n", err)
 					dialErrorShown = true
+					waiting = true
 				}
 				if !sleepCtx(ctx, backoff) {
 					return nil
@@ -251,8 +254,11 @@ func followEvents(parent context.Context, out, errOut io.Writer, asJSON, all boo
 			case res = <-endedCh:
 				break stream
 			case <-ctx.Done():
+				// Closing the connection unblocks the frame read, but a
+				// blocked stdout write cannot be interrupted. Do not wait for
+				// the stream goroutine here: Ctrl+C must exit even when a
+				// paused reader is holding stdout.
 				_ = conn.Close()
-				<-endedCh
 				return nil
 			}
 		}
@@ -536,8 +542,32 @@ func eventSummary(ev event.Event) string {
 		return dataString(ev.Data, "agent_id")
 	case event.KindTurnEnd:
 		return firstLine(dataString(ev.Data, "last_assistant_message"))
+	case event.KindGap:
+		reason := dataString(ev.Data, "reason")
+		if reason == "" {
+			reason = "unknown"
+		}
+		return fmt.Sprintf("%s ×%d", reason, dataInt(ev.Data, "dropped"))
 	default:
 		return ""
+	}
+}
+
+// dataInt reads an integer-valued data field. Event data decoded from JSON
+// carries float64; in-process events carry int.
+func dataInt(data map[string]any, key string) int {
+	switch n := data[key].(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return int(i)
+	default:
+		return 0
 	}
 }
 

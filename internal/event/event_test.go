@@ -37,7 +37,7 @@ func TestValidateAcceptsEveryKind(t *testing.T) {
 func TestValidateAcceptsGapReasons(t *testing.T) {
 	for _, reason := range []string{
 		"size", "age", "queue", "limit", "write",
-		"rejected", "hub-rejected", "corrupt", "incomplete", "late", "shutdown",
+		"rejected", "hub-rejected", "corrupt", "incomplete", "late", "shutdown", "unrecorded",
 	} {
 		gap := validEvent()
 		gap.Kind = KindGap
@@ -93,7 +93,7 @@ func TestValidateRejectsBadEvents(t *testing.T) {
 	}
 }
 
-func TestValidateAllowsSessionlessGapOnly(t *testing.T) {
+func TestValidateSessionlessRules(t *testing.T) {
 	gap := validEvent()
 	gap.Kind = KindGap
 	gap.Session = ""
@@ -101,11 +101,31 @@ func TestValidateAllowsSessionlessGapOnly(t *testing.T) {
 		t.Fatalf("Validate(sessionless gap) = %v, want nil", err)
 	}
 
+	// The gateway may leave a model call unlinked, but only by saying so.
+	for _, kind := range []Kind{KindModelRequest, KindModelResponse, KindToolIntent} {
+		ev := validEvent()
+		ev.Kind = kind
+		ev.Session = ""
+		ev.Data = map[string]any{"unlinked": true}
+		if err := ev.Validate(); err != nil {
+			t.Errorf("Validate(unlinked %s) = %v, want nil", kind, err)
+		}
+
+		ev.Data = map[string]any{}
+		if err := ev.Validate(); err == nil {
+			t.Errorf("Validate(%s) accepted an empty session without data.unlinked", kind)
+		}
+
+		ev.Data = map[string]any{"unlinked": "true"}
+		if err := ev.Validate(); err == nil {
+			t.Errorf("Validate(%s) accepted a non-bool data.unlinked", kind)
+		}
+	}
+
 	for _, kind := range []Kind{
-		KindSessionStart, KindSessionEnd, KindPrompt, KindToolIntent, KindToolStart,
+		KindSessionStart, KindSessionEnd, KindPrompt, KindToolStart,
 		KindToolEnd, KindSubagentStart, KindSubagentEnd, KindTurnEnd,
-		KindModelRequest, KindModelResponse, KindApprovalRequest,
-		KindApprovalDecision, KindContext, KindMetric,
+		KindApprovalRequest, KindApprovalDecision, KindContext, KindMetric,
 	} {
 		ev := validEvent()
 		ev.Kind = kind

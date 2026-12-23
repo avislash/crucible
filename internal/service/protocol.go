@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,8 +27,65 @@ func SocketPath(runtimeDir string) string {
 	return filepath.Join(runtimeDir, "service.sock")
 }
 
-// Request is one request on the service socket. Op is "start"; Argv, Dir, Env,
-// Size and Umask describe the session to start.
+// NotifyTokenChanged asks a running local service to reload the machine token
+// after a re-pair, so held events are delivered and the terminal relay
+// reconnects without a restart. It returns an error when the service is not
+// running or refuses the request; callers may ignore it when best effort.
+func NotifyTokenChanged(ctx context.Context, runtimeDir string) error {
+	return notify(ctx, runtimeDir, "reload-token", "notify token change")
+}
+
+// NotifyTerminalChanged asks a running local service to re-read the client-side
+// browser terminal access setting and apply it without a restart. It returns an
+// error when the service is not running or refuses the request; callers may
+// ignore it when best effort.
+func NotifyTerminalChanged(ctx context.Context, runtimeDir string) error {
+	return notify(ctx, runtimeDir, "reload-terminal", "notify terminal change")
+}
+
+// notify sends one no-payload request op to the service socket and returns any
+// error response.
+func notify(ctx context.Context, runtimeDir, op, action string) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", SocketPath(runtimeDir))
+	if err != nil {
+		return fmt.Errorf("service: %s: %w", action, err)
+	}
+	defer func() { _ = conn.Close() }()
+	deadline := time.Now().Add(requestTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return fmt.Errorf("service: set deadline: %w", err)
+	}
+	data, err := json.Marshal(Request{Op: op})
+	if err != nil {
+		return fmt.Errorf("service: encode request: %w", err)
+	}
+	data = append(data, '\n')
+	if _, err := conn.Write(data); err != nil {
+		return fmt.Errorf("service: write request: %w", err)
+	}
+	var resp Response
+	if err := json.NewDecoder(bufferedConn(conn)).Decode(&resp); err != nil {
+		return fmt.Errorf("service: decode response: %w", err)
+	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+func bufferedConn(conn net.Conn) io.Reader {
+	return bufio.NewReader(conn)
+}
+
+// Request is one request on the service socket. Op is "start" (start a holder),
+// "reload-token" (the machine token changed; reload without a restart) or
+// "reload-terminal" (the browser terminal access setting changed; apply it
+// without a restart). Argv, Dir, Env, Size and Umask describe the session to
+// start.
 type Request struct {
 	Op   string   `json:"op"`
 	Argv []string `json:"argv"`

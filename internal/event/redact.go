@@ -141,37 +141,54 @@ func splitKeyLines(s string) []string {
 	return append(lines, s[start:])
 }
 
-// redactAnthropic looks only at the first segment of the body, the
-// <type><2 digits> part. Real keys look like sk-ant-api03-<base64url>,
+// anthropicMinBody is the shortest base64url body accepted after the type
+// segment. Real keys carry a long body; a short trailing word is prose, such
+// as the "notes" in "desk-ant-api03-notes".
+const anthropicMinBody = 12
+
+// redactAnthropic looks at the first segment of the body, the type part, and
+// the body after it. Real keys look like sk-ant-api03-<base64url>,
 // sk-ant-oat01-<base64url> or sk-ant-admin01-<base64url>: lowercase letters
-// followed by exactly two digits. Prose such as "task-ant-colony-v2-notes" has
-// "colony" as its first segment, and "task-ant-v2-notes" has "v2" (one digit),
-// so both are left alone. Looking at later segments is unsafe: base64url
-// contains "-", so a chance lowercase segment would suppress redaction of a
-// real key.
+// followed by one or more digits, a hyphen, and a long base64url body. The
+// digits are not fixed at two, so a future api3 or api100 shape is recognised.
+// A type segment needs at least two letters, which keeps prose such as "v2"
+// from being a type. A hyphenated match also needs a long body, so a path like
+// "desk-ant-api03-notes" is left alone. Looking at later segments is unsafe:
+// base64url contains "-", so a chance lowercase segment would suppress
+// redaction of a real key.
 func redactAnthropic(match string) string {
 	body := strings.TrimPrefix(match, "sk-ant-")
-	first := body
 	if i := strings.IndexByte(body, '-'); i >= 0 {
-		first = body[:i]
+		if !isAnthropicTypeSegment(body[:i]) || len(body)-i-1 < anthropicMinBody {
+			return match
+		}
+		return "[redacted:anthropic]"
 	}
-	if !isAnthropicTypeSegment(first) {
+	// No separate body: a truncated key such as "sk-ant-api03" is still
+	// redacted when the whole remainder is a type segment.
+	if !isAnthropicTypeSegment(body) {
 		return match
 	}
 	return "[redacted:anthropic]"
 }
 
-// isAnthropicTypeSegment reports whether s is lowercase letters followed by
-// exactly two digits, such as api03, oat01 or admin01.
+// isAnthropicTypeSegment reports whether s is at least two lowercase letters
+// followed by one or more digits, such as api03, oat01, admin01, api3 or
+// api100.
 func isAnthropicTypeSegment(s string) bool {
 	i := 0
 	for i < len(s) && s[i] >= 'a' && s[i] <= 'z' {
 		i++
 	}
-	if i == 0 || len(s)-i != 2 {
+	if i < 2 || i == len(s) {
 		return false
 	}
-	return s[i] >= '0' && s[i] <= '9' && s[i+1] >= '0' && s[i+1] <= '9'
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // redactGitHubPAT requires a digit in the body of a github_pat_ token.

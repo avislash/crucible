@@ -281,6 +281,55 @@ func runHarness(mode string) {
 		fmt.Println("PRINTED")
 		waitLine()
 		os.Exit(0)
+	case "splitcolor":
+		// Write the first half of a colour CSI, signal the test through a file,
+		// wait, then write the rest. A holder sequence must not be inserted
+		// inside the split sequence. Raw mode keeps the terminal from echoing
+		// the test's input newline into the middle of the sequence.
+		if _, err := term.MakeRaw(int(os.Stdin.Fd())); err != nil {
+			fmt.Fprintf(os.Stderr, "make raw: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println("READY")
+		waitLine()
+		fmt.Print("\x1b[38;5;")
+		writePart1Marker()
+		waitLine()
+		fmt.Print("196mRED\n")
+		waitLine()
+		os.Exit(0)
+	case "splitutf8":
+		// Write the first byte of a UTF-8 character, signal the test, wait,
+		// then write the rest. A holder sequence must not split the character.
+		if _, err := term.MakeRaw(int(os.Stdin.Fd())); err != nil {
+			fmt.Fprintf(os.Stderr, "make raw: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println("READY")
+		waitLine()
+		_, _ = os.Stdout.Write([]byte{0xE2})
+		writePart1Marker()
+		waitLine()
+		_, _ = os.Stdout.Write([]byte{0x82, 0xAC})
+		fmt.Print("EURO\n")
+		waitLine()
+		os.Exit(0)
+	case "regionflood":
+		// Fill the replay buffer with harness region resets, then wait. A very
+		// tall view attaching afterwards must not have its attach dropped by
+		// the pending limit. Raw mode keeps the replay free of echoed input.
+		if _, err := term.MakeRaw(int(os.Stdin.Fd())); err != nil {
+			fmt.Fprintf(os.Stderr, "make raw: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println("READY")
+		waitLine()
+		n := envInt("CRUCIBLE_TEST_REGION_FLOOD", 32768)
+		_, _ = os.Stdout.WriteString(strings.Repeat("\x1b[r", n))
+		fmt.Print("FLOODED")
+		waitLine()
+		fmt.Println("DONE")
+		os.Exit(0)
 	case "umask":
 		fmt.Println("READY")
 		waitLine()
@@ -299,8 +348,15 @@ func runHarness(mode string) {
 		fmt.Println("READY")
 		waitLine()
 		fmt.Print("FINAL")
+		// A process-directed signal is delivered asynchronously: the kernel
+		// may hand it to another thread, so returning to user code and
+		// exiting immediately can win the race and report 99 instead of the
+		// signal. Wait for the signal to terminate the process. The sleep is
+		// only a fallback, so a signal that is never delivered fails the
+		// test with a visible 99 instead of hanging it.
 		_ = syscall.Kill(os.Getpid(), envSignal("CRUCIBLE_TEST_SIGNAL"))
-		os.Exit(99) // unreachable when the signal works
+		time.Sleep(5 * time.Second)
+		os.Exit(99)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown harness mode %q\n", mode)
 		os.Exit(2)
@@ -331,6 +387,14 @@ func sizeEchoLoop() {
 func waitLine() {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Scan()
+}
+
+// writePart1Marker tells a test that the harness has written the first half of
+// a split sequence, without writing anything else to the terminal.
+func writePart1Marker() {
+	if path := os.Getenv("CRUCIBLE_TEST_PART1_FILE"); path != "" {
+		_ = os.WriteFile(path, []byte("1"), 0o600) // #nosec G703 -- test fixture path
+	}
 }
 
 func printSize() {

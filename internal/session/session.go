@@ -108,6 +108,11 @@ type Meta struct {
 	Started    time.Time `json:"started"`
 	HolderPID  int       `json:"holder_pid"`
 	HarnessPID int       `json:"harness_pid"`
+	// Cols and Rows are the PTY size the harness was started at. They are
+	// informational (the relay announces them); the effective size can change
+	// as views attach and leave.
+	Cols uint16 `json:"cols,omitempty"`
+	Rows uint16 `json:"rows,omitempty"`
 }
 
 // NewID returns a new random session ID: 16 lowercase hex characters.

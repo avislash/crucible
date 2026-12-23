@@ -24,6 +24,12 @@ func requireScaleTests(t *testing.T) {
 	}
 }
 
+// latencyChecksEnabled gates wall-clock bounds that are only meaningful on an
+// unloaded machine. Set CRUCIBLE_LATENCY_TESTS=1 to run them.
+func latencyChecksEnabled() bool {
+	return os.Getenv("CRUCIBLE_LATENCY_TESTS") == "1"
+}
+
 func storeTimed(t *testing.T, ob *Outbox, runs int) time.Duration {
 	t.Helper()
 	durations := make([]time.Duration, 0, runs)
@@ -113,7 +119,7 @@ func TestStoreCostSmall(t *testing.T) {
 
 	largeMedian := storeTimed(t, large, 7)
 	t.Logf("25-event Store: empty %v, 10k-row %v", emptyMedian, largeMedian)
-	if largeMedian > emptyMedian*2+2*time.Millisecond {
+	if latencyChecksEnabled() && largeMedian > emptyMedian*2+2*time.Millisecond {
 		t.Errorf("Store on a 10k-row outbox took %v, empty took %v; cost grows with table size", largeMedian, emptyMedian)
 	}
 }
@@ -398,7 +404,7 @@ func TestTruncateManyStringsSmall(t *testing.T) {
 		t.Fatal("prepareData did not truncate a 6 MiB object")
 	}
 	t.Logf("truncated %d bytes in %v (one marshal: %v)", len(encoded), elapsed, encodeTime)
-	if elapsed > encodeTime*3+50*time.Millisecond {
+	if latencyChecksEnabled() && elapsed > encodeTime*3+50*time.Millisecond {
 		t.Errorf("truncation took %v; one marshal took %v, so it is re-encoding per string", elapsed, encodeTime)
 	}
 	if originalBytes <= maxPayloadBytes {

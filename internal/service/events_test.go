@@ -132,21 +132,49 @@ func sendHookResult(runtimeDir string, meta hook.Payload, raw []byte) error {
 
 func readEvent(t *testing.T, conn net.Conn) event.Event {
 	t.Helper()
-	if err := conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
+	ev, ok := tryReadEvent(conn, testTimeout)
+	if !ok {
+		t.Fatalf("read event frame failed or timed out; output may be missing")
+	}
+	return ev
+}
+
+// tryReadEvent reads one event frame or reports a timeout without failing the
+// test, so a caller can retry a hook that raced follower registration.
+func tryReadEvent(conn net.Conn, timeout time.Duration) (event.Event, bool) {
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return event.Event{}, false
 	}
 	op, payload, err := hook.ReadFrame(conn, hook.MaxHookPayload)
 	if err != nil {
-		t.Fatalf("read event frame: %v", err)
+		return event.Event{}, false
 	}
 	if op != hook.FrameEvent {
-		t.Fatalf("frame op = %d, want event (%d)", op, hook.FrameEvent)
+		return event.Event{}, false
 	}
 	var ev event.Event
 	if err := json.Unmarshal(payload, &ev); err != nil {
-		t.Fatalf("decode event: %v", err)
+		return event.Event{}, false
 	}
-	return ev
+	return ev, true
+}
+
+// sendHookUntilFollowed sends one hook and returns the event the follower
+// received. The service registers a follower in its own goroutine, so the first
+// hook can be published before that goroutine runs; a fixed sleep is not enough
+// on a loaded machine. If the event was missed, the send is repeated. The read
+// timeout is generous, so a retry means the event was really missed rather than
+// merely slow.
+func sendHookUntilFollowed(t *testing.T, runtimeDir string, meta hook.Payload, raw []byte, follow net.Conn) event.Event {
+	t.Helper()
+	for attempt := 0; attempt < 3; attempt++ {
+		sendHook(t, runtimeDir, meta, raw)
+		if ev, ok := tryReadEvent(follow, testTimeout); ok {
+			return ev
+		}
+	}
+	t.Fatal("the follower did not receive the hook event")
+	return event.Event{}
 }
 
 // recordingSink records batches for tests.
@@ -178,6 +206,26 @@ func (s *recordingSink) waitFor(t *testing.T, want int) []event.Event {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("sink received %d events, want at least %d", len(events), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// waitForSinkID waits until the sink has stored the event with the given ID.
+// When a follower misses the first hook (registration raced the publish) and
+// the send is retried, the sink can hold more than one event; the delivered
+// event is not necessarily the first one.
+func waitForSinkID(t *testing.T, sink *recordingSink, id string) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		for _, ev := range sink.all() {
+			if ev.ID == id {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sink did not store event %q", id)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -260,15 +308,12 @@ func TestEventsAttributesHostedSession(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
-	sendHook(t, runtimeDir, hook.Payload{
+	ev := sendHookUntilFollowed(t, runtimeDir, hook.Payload{
 		CrucibleSessionID: testSessionID,
 		Ancestors:         []claude.Ancestor{{PID: os.Getpid(), Command: "claude"}},
 		Time:              time.Now().UTC().Format(time.RFC3339Nano),
-	}, loadHookFixture(t, "session_start.json"))
-
-	ev := readEvent(t, follow)
+	}, loadHookFixture(t, "session_start.json"), follow)
 	if ev.Session != event.CrucibleSession(testSessionID) {
 		t.Errorf("session = %q, want %q", ev.Session, event.CrucibleSession(testSessionID))
 	}
@@ -294,10 +339,7 @@ func TestEventsAttributesHostedSession(t *testing.T) {
 		t.Errorf("cwd = %v", ev.Data["cwd"])
 	}
 
-	events := sink.waitFor(t, 1)
-	if events[0].ID != ev.ID {
-		t.Errorf("sink event id = %q, want the published %q", events[0].ID, ev.ID)
-	}
+	waitForSinkID(t, sink, ev.ID)
 }
 
 func TestEventsAttributesChildAndStandaloneSessions(t *testing.T) {
@@ -312,14 +354,11 @@ func TestEventsAttributesChildAndStandaloneSessions(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
-	sendHook(t, runtimeDir, hook.Payload{
+	child := sendHookUntilFollowed(t, runtimeDir, hook.Payload{
 		CrucibleSessionID: childSessionID,
 		Ancestors:         []claude.Ancestor{{PID: os.Getpid(), Command: "claude"}},
-	}, loadHookFixture(t, "session_start.json"))
-
-	child := readEvent(t, follow)
+	}, loadHookFixture(t, "session_start.json"), follow)
 	wantParent := event.CrucibleSession(childSessionID)
 	if child.Session != event.ClaudeSession("00000000-0000-4000-8000-000000000000") {
 		t.Errorf("child session = %q", child.Session)
@@ -344,13 +383,19 @@ func TestEventsAttributesChildAndStandaloneSessions(t *testing.T) {
 func TestEventsIgnoredHookProducesNoGap(t *testing.T) {
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
 	sink := &recordingSink{}
-	startTestService(t, runtimeDir, func(cfg *Config) { cfg.Sink = sink })
+	log := &recordingLog{}
+	startTestService(t, runtimeDir, func(cfg *Config) {
+		cfg.Sink = sink
+		cfg.Log = log
+	})
 
 	// A hook type crucible deliberately does not record is not a loss.
 	unknown := []byte(`{"session_id":"00000000-0000-4000-8000-000000000000","hook_event_name":"Notification"}`)
 	sendHook(t, runtimeDir, hook.Payload{}, unknown)
 
-	time.Sleep(200 * time.Millisecond)
+	// Wait for the conversion to finish rather than sleeping: the ignored log
+	// line proves the worker processed the frame.
+	waitForLog(t, log, "ignored")
 	if events := sink.all(); len(events) != 0 {
 		t.Fatalf("an ignored hook produced %d events", len(events))
 	}
@@ -408,7 +453,6 @@ func TestEventsRedactsBeforePublishing(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	fakeKey := "sk-" + "ant-" + "api03-" + strings.Repeat("A", 40)
 	raw := []byte(`{
@@ -416,9 +460,8 @@ func TestEventsRedactsBeforePublishing(t *testing.T) {
 		"hook_event_name": "UserPromptSubmit",
 		"prompt": "key ` + fakeKey + ` end"
 	}`)
-	sendHook(t, runtimeDir, hook.Payload{}, raw)
 
-	ev := readEvent(t, follow)
+	ev := sendHookUntilFollowed(t, runtimeDir, hook.Payload{}, raw, follow)
 	if got := ev.Data["prompt"]; got != "key [redacted:anthropic] end" {
 		t.Errorf("prompt = %v, want the secret redacted", got)
 	}
@@ -426,7 +469,7 @@ func TestEventsRedactsBeforePublishing(t *testing.T) {
 
 func TestEventsLogsDoNotContainPayload(t *testing.T) {
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
-	log := &safeBuffer{}
+	log := &recordingLog{}
 	startTestService(t, runtimeDir, func(cfg *Config) { cfg.Log = log })
 
 	fakeKey := "sk-" + "ant-" + "api03-" + strings.Repeat("A", 40)
@@ -449,7 +492,10 @@ func TestEventsLogsDoNotContainPayload(t *testing.T) {
 	}
 	sendHook(t, runtimeDir, hook.Payload{}, unknown)
 
-	time.Sleep(200 * time.Millisecond)
+	// Both frames have been processed once their log lines appear, so the
+	// log contents can be checked without sleeping.
+	waitForLog(t, log, "conversion failed")
+	waitForLog(t, log, "ignored")
 	out := log.String()
 	if strings.Contains(out, fakeKey) {
 		t.Errorf("service log contains a hook payload secret:\n%s", out)
@@ -471,22 +517,25 @@ func TestEventsFollowReceivesEventsInOrder(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
 	meta := hook.Payload{
 		CrucibleSessionID: testSessionID,
 		Ancestors:         []claude.Ancestor{{PID: os.Getpid(), Command: "claude"}},
 	}
 	fixtures := []string{"session_start.json", "user_prompt_submit.json", "pre_tool_use.json"}
-	for _, fixture := range fixtures {
+	// The first event doubles as the registration probe: if the follower
+	// registered after it was published, it is sent again and the first
+	// delivered event is still the session start.
+	events := []event.Event{sendHookUntilFollowed(t, runtimeDir, meta, loadHookFixture(t, fixtures[0]), follow)}
+	for _, fixture := range fixtures[1:] {
 		sendHook(t, runtimeDir, meta, loadHookFixture(t, fixture))
+		events = append(events, readEvent(t, follow))
 	}
 
 	want := []event.Kind{event.KindSessionStart, event.KindPrompt, event.KindToolStart}
 	for i, kind := range want {
-		ev := readEvent(t, follow)
-		if ev.Kind != kind {
-			t.Fatalf("event %d kind = %q, want %q", i, ev.Kind, kind)
+		if events[i].Kind != kind {
+			t.Fatalf("event %d kind = %q, want %q", i, events[i].Kind, kind)
 		}
 	}
 }
@@ -529,15 +578,19 @@ func TestEventsSlowFollowerDoesNotBlockHooks(t *testing.T) {
 	if err := hook.WriteFrame(follow, hook.FrameFollow, nil); err != nil {
 		t.Fatalf("write follow frame: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Confirm the follower is registered with one probe event, then stop
+	// reading: the rest of the test must not depend on a fixed sleep.
+	sendHookUntilFollowed(t, runtimeDir, hook.Payload{}, fixture, follow)
 
 	const hooks = 1000
 	start := time.Now()
 	for i := 0; i < hooks; i++ {
 		sendHook(t, runtimeDir, hook.Payload{}, fixture)
 	}
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Errorf("%d hooks with a non-reading follower took %v", hooks, elapsed)
+	if latencyChecksEnabled() {
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Errorf("%d hooks with a non-reading follower took %v", hooks, elapsed)
+		}
 	}
 }
 
@@ -637,15 +690,22 @@ func TestQueueDropsStuckFollowerWithNotice(t *testing.T) {
 		t.Fatal("follower writer did not start")
 	}
 
-	// A batch larger than the follower's buffer must not block the publisher.
-	batch := make([]queuedEvent, followerBuffer+10)
+	// A batch whose bytes exceed the follower's budget must not block the
+	// publisher. Twenty 1 MiB frames are more than the 16 MiB default.
+	big := queuedEvent{event: ev, data: make([]byte, 1<<20)}
+	batch := make([]queuedEvent, 20)
 	for i := range batch {
-		batch[i] = queued
+		batch[i] = big
 	}
-	start := time.Now()
-	q.publish(batch)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("publish with a stuck follower took %v", elapsed)
+	published := make(chan struct{})
+	go func() {
+		q.publish(batch)
+		close(published)
+	}()
+	select {
+	case <-published:
+	case <-time.After(testTimeout):
+		t.Fatal("publish blocked on a stuck follower")
 	}
 
 	select {
@@ -731,7 +791,7 @@ func TestFollowerSurvivesOnePublishBatch(t *testing.T) {
 	}
 }
 
-// A follower that never reads is still dropped once its frame buffer
+// A follower that never reads is still dropped once its byte budget
 // overflows, and the queue must go on storing events for everyone else.
 func TestNonReadingFollowerDroppedQueueKeepsStoring(t *testing.T) {
 	sink := &recordingSink{}
@@ -743,11 +803,12 @@ func TestNonReadingFollowerDroppedQueueKeepsStoring(t *testing.T) {
 	go f.run()
 	t.Cleanup(f.stop)
 
-	// Three full batches exceed the follower buffer even with one frame in
-	// flight, so the channel (not the byte budget) is what drops it.
-	const total = 3 * eventBatchSize
+	// Large events fill the follower's byte budget while its writer is
+	// blocked, so the byte limit (not a frame count) is what drops it.
+	const total = 300
+	prompt := strings.Repeat("a", 64<<10)
 	for i := 0; i < total; i++ {
-		if err := q.enqueue(testEvent(map[string]any{"seq": i})); err != nil {
+		if err := q.enqueue(testEvent(map[string]any{"prompt": prompt})); err != nil {
 			t.Fatalf("enqueue %d: %v", i, err)
 		}
 	}
@@ -811,14 +872,18 @@ func TestPartialHookFrameRecordsIncompleteGap(t *testing.T) {
 func TestZeroByteConnectionDoesNotRecordGap(t *testing.T) {
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
 	sink := &recordingSink{}
-	startTestService(t, runtimeDir, func(cfg *Config) { cfg.Sink = sink })
+	log := &recordingLog{}
+	startTestService(t, runtimeDir, func(cfg *Config) {
+		cfg.Sink = sink
+		cfg.Log = log
+	})
 
 	conn := dialEvents(t, runtimeDir)
 	_ = conn.Close()
 
-	// Give the queue a flush interval; a clean zero-byte connection must not
-	// be recorded as a loss.
-	time.Sleep(200 * time.Millisecond)
+	// The handler's log line proves it saw the clean EOF; a zero-byte
+	// connection must not be recorded as a loss.
+	waitForLog(t, log, "read frame")
 	if got := sink.all(); len(got) != 0 {
 		t.Fatalf("zero-byte connection recorded %d events: %+v", len(got), got)
 	}

@@ -54,6 +54,19 @@ type Config struct {
 	// HolderCommand starts a holder process. Empty means this executable run
 	// as "session-host".
 	HolderCommand HolderCommand
+	// ScopeStarter, when non-nil, tries to start each holder in its own
+	// transient systemd user scope so `systemctl kill` and OOM kills of the
+	// service unit cannot reach hosted sessions. Nil means defaultScopeStarter.
+	// Tests inject a fake.
+	ScopeStarter ScopeStarter
+	// OnTokenChanged is called when a client reports that the machine token
+	// was replaced (service socket op "reload-token"), so the forwarder and
+	// terminal relay can reload it without a service restart.
+	OnTokenChanged func()
+	// OnTerminalChanged is called when a client reports that the browser
+	// terminal access setting changed (service socket op "reload-terminal"),
+	// so the terminal relay can apply it without a service restart.
+	OnTerminalChanged func()
 	// CheckPeer validates the user on the other end of a connection. Empty
 	// means session.CheckPeer.
 	CheckPeer func(*net.UnixConn) error
@@ -80,10 +93,15 @@ type Service struct {
 	runtimeDir string
 	log        io.Writer
 
-	holderCommand HolderCommand
-	checkPeer     func(*net.UnixConn) error
-	sink          Sink
-	machine       string
+	holderCommand     HolderCommand
+	scopeStarter      ScopeStarter
+	onTokenChanged    func()
+	onTerminalChanged func()
+	checkPeer         func(*net.UnixConn) error
+	sink              Sink
+	machine           string
+
+	scopeFallbackOnce sync.Once
 
 	requestBytes       *byteLimiter
 	requestReadTimeout time.Duration
@@ -115,6 +133,9 @@ func New(cfg Config) *Service {
 	if cfg.HolderCommand == nil {
 		cfg.HolderCommand = defaultHolderCommand
 	}
+	if cfg.ScopeStarter == nil {
+		cfg.ScopeStarter = defaultScopeStarter
+	}
 	if cfg.CheckPeer == nil {
 		cfg.CheckPeer = session.CheckPeer
 	}
@@ -143,6 +164,9 @@ func New(cfg Config) *Service {
 		runtimeDir:         cfg.RuntimeDir,
 		log:                cfg.Log,
 		holderCommand:      cfg.HolderCommand,
+		scopeStarter:       cfg.ScopeStarter,
+		onTokenChanged:     cfg.OnTokenChanged,
+		onTerminalChanged:  cfg.OnTerminalChanged,
 		checkPeer:          cfg.CheckPeer,
 		sink:               cfg.Sink,
 		machine:            cfg.Machine,
@@ -238,16 +262,33 @@ func (s *Service) handleConn(conn net.Conn) {
 		_ = writeResponse(conn, Response{Error: err.Error()})
 		return
 	}
-	if err := writeResponse(conn, s.handleStart(req)); err != nil {
+	if err := writeResponse(conn, s.handleRequest(req)); err != nil {
 		s.logf("write response: %v", err)
+	}
+}
+
+// handleRequest dispatches one service socket request.
+func (s *Service) handleRequest(req Request) Response {
+	switch req.Op {
+	case "start":
+		return s.handleStart(req)
+	case "reload-token":
+		if s.onTokenChanged != nil {
+			s.onTokenChanged()
+		}
+		return Response{}
+	case "reload-terminal":
+		if s.onTerminalChanged != nil {
+			s.onTerminalChanged()
+		}
+		return Response{}
+	default:
+		return Response{Error: fmt.Sprintf("service: unknown op %q", req.Op)}
 	}
 }
 
 // handleStart validates a request, picks a name and starts one holder.
 func (s *Service) handleStart(req Request) Response {
-	if req.Op != "start" {
-		return Response{Error: fmt.Sprintf("service: unknown op %q", req.Op)}
-	}
 	if len(req.Argv) == 0 {
 		return Response{Error: "service: argv is empty"}
 	}
@@ -346,6 +387,12 @@ func nextName(base string, used map[string]struct{}) string {
 // startHolder starts one holder process and waits until its socket accepts a
 // connection. The spec is written on the holder's stdin, never in its argv or
 // environment, because argv is visible to other users in ps.
+//
+// On Linux with a systemd user manager the holder starts in its own transient
+// scope (crucible-session-<id>.scope) so `systemctl kill crucible.service` and
+// an OOM kill of the unit cannot kill hosted sessions. When no scope is
+// available or systemd-run fails before a holder is ready, the holder starts
+// directly in the service's cgroup as before, and one line is logged saying so.
 func (s *Service) startHolder(spec session.Spec) (int, error) {
 	specJSON, err := json.Marshal(spec)
 	if err != nil {
@@ -355,19 +402,68 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 		return 0, errors.New("service: session spec is too large")
 	}
 
-	cmd, err := s.holderCommand()
+	base, err := s.holderCommand()
 	if err != nil {
 		return 0, err
 	}
+	configureHolderCmd(base)
+
+	if s.scopeStarter != nil {
+		scoped, scopeErr := s.scopeStarter(scopeUnitName(spec.ID), base)
+		switch {
+		case scopeErr != nil:
+			s.logScopeFallback(scopeErr)
+		case scoped != nil:
+			configureHolderCmd(scoped)
+			if scoped.Env == nil {
+				scoped.Env = base.Env
+			}
+			pid, detail, runErr := s.runHolderCmd(spec, specJSON, scoped)
+			if runErr == nil {
+				return pid, nil
+			}
+			// A holder that ran and reported its own diagnostic is not a
+			// systemd failure; do not start a second holder for it.
+			if strings.Contains(detail, "crucible session-host:") {
+				return 0, runErr
+			}
+			s.logScopeFallback(errors.New("systemd-run failed"))
+		}
+	}
+
+	pid, _, err := s.runHolderCmd(spec, specJSON, base)
+	return pid, err
+}
+
+// configureHolderCmd applies the wait-independent settings every holder
+// command carries, scoped or not.
+func configureHolderCmd(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setsid = true
 	cmd.Dir = "/"
+}
 
+// logScopeFallback logs one line per service lifetime when holders fall back
+// to sharing the service's cgroup. It never logs holder arguments or a spec.
+func (s *Service) logScopeFallback(reason error) {
+	if reason == nil {
+		reason = errors.New("scope unavailable")
+	}
+	s.scopeFallbackOnce.Do(func() {
+		s.logf("systemd user scope unavailable (%s); sessions share the service's cgroup",
+			sanitizeCapped(reason.Error(), 256))
+	})
+}
+
+// runHolderCmd starts one holder command and waits until its socket accepts a
+// connection. detail is the holder's captured stderr, for fallback decisions
+// and error messages.
+func (s *Service) runHolderCmd(spec session.Spec, specJSON []byte, cmd *exec.Cmd) (int, string, error) {
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
-		return 0, fmt.Errorf("service: open %s: %w", os.DevNull, err)
+		return 0, "", fmt.Errorf("service: open %s: %w", os.DevNull, err)
 	}
 	defer func() { _ = devNull.Close() }()
 	cmd.Stdout = devNull
@@ -377,7 +473,7 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 	// hosting.
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		return 0, fmt.Errorf("service: holder stderr pipe: %w", err)
+		return 0, "", fmt.Errorf("service: holder stderr pipe: %w", err)
 	}
 	cmd.Stderr = stderrW
 
@@ -385,13 +481,13 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 	if err != nil {
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		return 0, fmt.Errorf("service: holder stdin: %w", err)
+		return 0, "", fmt.Errorf("service: holder stdin: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
-		return 0, fmt.Errorf("service: start holder: %w", err)
+		return 0, "", fmt.Errorf("service: start holder: %w", err)
 	}
 	pid := cmd.Process.Pid
 	// The holder owns the write end now.
@@ -459,13 +555,13 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 		// stderr; include that detail rather than only the broken pipe.
 		detail := stderrDetail(stderrDone, &stderrMu, &stderrBuf)
 		if detail != "" {
-			return 0, fmt.Errorf("service: send session spec: %w: %s", err, detail)
+			return 0, detail, fmt.Errorf("service: send session spec: %w: %s", err, detail)
 		}
-		return 0, fmt.Errorf("service: send session spec: %w", err)
+		return 0, detail, fmt.Errorf("service: send session spec: %w", err)
 	}
 	if err := stdin.Close(); err != nil {
 		_ = cmd.Process.Kill()
-		return 0, fmt.Errorf("service: close holder stdin: %w", err)
+		return 0, "", fmt.Errorf("service: close holder stdin: %w", err)
 	}
 
 	sockPath := session.SocketPath(s.runtimeDir, spec.ID)
@@ -473,7 +569,7 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 	for {
 		if dialHolder(sockPath) == nil {
 			ready.Store(true)
-			return pid, nil
+			return pid, "", nil
 		}
 		select {
 		case <-exited:
@@ -482,7 +578,7 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 			if detail != "" {
 				msg += ": " + detail
 			}
-			return 0, errors.New(msg)
+			return 0, detail, errors.New(msg)
 		default:
 		}
 		if time.Now().After(deadline) {
@@ -492,7 +588,7 @@ func (s *Service) startHolder(spec session.Spec) (int, error) {
 			if detail != "" {
 				msg += ": " + detail
 			}
-			return 0, errors.New(msg)
+			return 0, detail, errors.New(msg)
 		}
 		time.Sleep(holderPollInterval)
 	}

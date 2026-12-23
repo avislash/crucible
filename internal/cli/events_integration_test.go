@@ -229,6 +229,23 @@ func (p *followClient) nextLine(t *testing.T, timeout time.Duration) string {
 	return line
 }
 
+// assertNoLines drains the client's stdout after it exits and fails if any line
+// was printed. It replaces a fixed sleep with the closed-pipe condition.
+func (p *followClient) assertNoLines(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	for {
+		select {
+		case line, ok := <-p.lines:
+			if !ok {
+				return
+			}
+			t.Errorf("stdout = %q, want empty", line)
+		case <-time.After(timeout):
+			t.Fatal("follow stdout reader did not finish")
+		}
+	}
+}
+
 // waitForBuffer waits until buf contains sub.
 func waitForBuffer(t *testing.T, buf *syncBuffer, sub string, timeout time.Duration) {
 	t.Helper()
@@ -275,7 +292,9 @@ func decodeEventLine(t *testing.T, line string) event.Event {
 // retrying is the only way to wait for readiness without a handshake.
 func warmUpFollow(t *testing.T, p *followClient, runtimeDir, sessionID, fixture string, viaShell bool) string {
 	t.Helper()
-	time.Sleep(100 * time.Millisecond)
+	// Retrying the hook is the readiness wait: a hook sent before the follow
+	// client registers is dropped, so a fixed sleep is neither needed nor
+	// reliable.
 	for attempt := 0; attempt < 5; attempt++ {
 		runHook(t, runtimeDir, sessionID, fixture, viaShell)
 		if line, ok := p.tryLine(2 * time.Second); ok {
@@ -493,9 +512,7 @@ func TestEventsFollowDoesNotCreateRuntimeFolders(t *testing.T) {
 	if follow.waitErr != nil {
 		t.Errorf("events --follow exit = %v, want 0", follow.waitErr)
 	}
-	if line, ok := follow.tryLine(50 * time.Millisecond); ok {
-		t.Errorf("stdout = %q, want empty", line)
-	}
+	follow.assertNoLines(t, 2*time.Second)
 
 	entries, err := os.ReadDir(runtimeDir)
 	if err != nil {
@@ -523,11 +540,9 @@ func TestEventsFollowRejectsInsecureRuntimeFolder(t *testing.T) {
 		t.Fatalf("chmod: %v", err)
 	}
 
-	accepted := make(chan struct{}, 1)
-	startFakeEventsServer(t, crucible, func(conn net.Conn) {
-		accepted <- struct{}{}
-		_ = conn.Close()
-	})
+	// No accept goroutine: any connection the client makes stays pending in
+	// the listener's queue, so the check after the client exits is exact.
+	ln := listenFakeEvents(t, crucible)
 
 	stdout, stderr, code := runCLI(t, runtimeDir, t.TempDir(), "events", "--follow")
 	if code != 1 {
@@ -539,11 +554,7 @@ func TestEventsFollowRejectsInsecureRuntimeFolder(t *testing.T) {
 	if !strings.Contains(stderr, "not private: mode 0777") {
 		t.Errorf("stderr = %q, want the real folder reason", stderr)
 	}
-	select {
-	case <-accepted:
-		t.Fatal("events --follow connected to a socket in a 0777 folder")
-	case <-time.After(100 * time.Millisecond):
-	}
+	assertNoPendingConnection(t, ln)
 }
 
 func TestEventsFollowRejectsSymlinkedRuntimeFolder(t *testing.T) {
@@ -559,11 +570,7 @@ func TestEventsFollowRejectsSymlinkedRuntimeFolder(t *testing.T) {
 		t.Fatalf("create symlink: %v", err)
 	}
 
-	accepted := make(chan struct{}, 1)
-	startFakeEventsServer(t, realDir, func(conn net.Conn) {
-		accepted <- struct{}{}
-		_ = conn.Close()
-	})
+	ln := listenFakeEvents(t, realDir)
 
 	stdout, stderr, code := runCLI(t, runtimeDir, t.TempDir(), "events", "--follow")
 	if code != 1 {
@@ -575,11 +582,7 @@ func TestEventsFollowRejectsSymlinkedRuntimeFolder(t *testing.T) {
 	if !strings.Contains(stderr, "is a symlink") {
 		t.Errorf("stderr = %q, want the real symlink reason", stderr)
 	}
-	select {
-	case <-accepted:
-		t.Fatal("events --follow connected through a symlinked runtime folder")
-	case <-time.After(100 * time.Millisecond):
-	}
+	assertNoPendingConnection(t, ln)
 }
 
 func TestEventsFollowAcceptsPrivateFolderUnderInsecureParent(t *testing.T) {
@@ -722,6 +725,41 @@ func secureRuntimeDir(t *testing.T) string {
 	return runtimeDir
 }
 
+// listenFakeEvents listens on the events socket without accepting, so a
+// negative connection check can inspect the backlog exactly.
+func listenFakeEvents(t *testing.T, runtimeDir string) net.Listener {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", hook.EventsSocketPath(runtimeDir))
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln
+}
+
+// assertNoPendingConnection checks, without sleeping, that no client is waiting
+// in the listener's accept queue.
+func assertNoPendingConnection(t *testing.T, ln net.Listener) {
+	t.Helper()
+	ul, ok := ln.(*net.UnixListener)
+	if !ok {
+		t.Fatalf("listener is %T, want *net.UnixListener", ln)
+	}
+	if err := ul.SetDeadline(time.Now()); err != nil {
+		t.Fatalf("set listener deadline: %v", err)
+	}
+	conn, err := ul.Accept()
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("client connected to a socket it should have refused")
+	}
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("Accept error = %v, want a timeout with no pending connection", err)
+	}
+}
+
 func startFakeEventsServer(t *testing.T, runtimeDir string, handle func(net.Conn)) {
 	t.Helper()
 	var lc net.ListenConfig
@@ -831,7 +869,9 @@ func TestEventsFollowAcceptThenCloseDoesNotBusyLoop(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- followEvents(ctx, &stdout, &stderr, false, false) }()
 
-	time.Sleep(time.Second)
+	// Wait for the first failed attempt to be reported instead of sleeping for
+	// a fixed second: on a loaded machine the dial and close can take longer.
+	waitForBuffer(t, &stderr, "crucible: service stopped; waiting for it…", 5*time.Second)
 	cancel()
 	select {
 	case err := <-done:
@@ -842,8 +882,10 @@ func TestEventsFollowAcceptThenCloseDoesNotBusyLoop(t *testing.T) {
 		t.Fatal("followEvents did not exit after cancellation")
 	}
 
+	// A tight loop would already have made hundreds of attempts before the
+	// waiting line above was observed; the backoff keeps this small.
 	if got := attempts.Load(); got > 6 {
-		t.Errorf("connection attempts in one second = %d, want at most 6 (250ms -> 2s backoff)", got)
+		t.Errorf("connection attempts = %d, want at most 6 (250ms -> 2s backoff)", got)
 	}
 	const stopped = "crucible: service stopped; waiting for it…"
 	if got := strings.Count(stderr.String(), stopped); got != 1 {
@@ -951,6 +993,125 @@ func TestEventsFollowCancelDuringDialPrintsNoWaiting(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "waiting") {
 		t.Errorf("cancelling during a dial printed a waiting line: %q", stderr.String())
+	}
+}
+
+// TestEventsFollowReconnectAfterDialError checks that a non-"service is down"
+// dial error is printed once and that a later successful connection reports the
+// reconnect, like any other outage.
+func TestEventsFollowReconnectAfterDialError(t *testing.T) {
+	runtimeDir := secureRuntimeDir(t)
+	originalWindow := followEstablishWindow
+	followEstablishWindow = 100 * time.Millisecond
+	t.Cleanup(func() { followEstablishWindow = originalWindow })
+
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	startFakeEventsServer(t, runtimeDir, func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		if _, _, err := hook.ReadFrame(conn, hook.MaxHookPayload); err != nil {
+			return
+		}
+		<-hold
+	})
+
+	var dials atomic.Int64
+	originalDial := followDial
+	followDial = func(ctx context.Context, path string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return nil, syscall.EACCES
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", path)
+	}
+	t.Cleanup(func() { followDial = originalDial })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- followEvents(ctx, &stdout, &stderr, false, false) }()
+
+	waitForBuffer(t, &stderr, "cannot connect to the events socket", 5*time.Second)
+	waitForBuffer(t, &stderr, "crucible: reconnected; events from while it was down are not shown", 5*time.Second)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("followEvents: %v; stderr = %q", err, stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("followEvents did not exit after cancellation")
+	}
+
+	if got := strings.Count(stderr.String(), "cannot connect to the events socket"); got != 1 {
+		t.Errorf("dial-error line appears %d times, want 1; stderr:\n%s", got, stderr.String())
+	}
+	if got := strings.Count(stderr.String(), "reconnected"); got != 1 {
+		t.Errorf("reconnected line appears %d times, want 1; stderr:\n%s", got, stderr.String())
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+}
+
+// blockingWriter blocks every write until release is closed, like a reader that
+// stopped consuming stdout.
+type blockingWriter struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	select {
+	case w.started <- struct{}{}:
+	default:
+	}
+	<-w.release
+	return len(p), nil
+}
+
+// TestEventsFollowCancelDoesNotWaitForBlockedStdout checks that Ctrl+C exits
+// even while an event line is stuck writing to a paused stdout reader.
+func TestEventsFollowCancelDoesNotWaitForBlockedStdout(t *testing.T) {
+	runtimeDir := secureRuntimeDir(t)
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	startFakeEventsServer(t, runtimeDir, func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		if _, _, err := hook.ReadFrame(conn, hook.MaxHookPayload); err != nil {
+			return
+		}
+		writeTestEvent(t, conn, event.Event{
+			V:       event.Version,
+			TS:      event.NewTimestamp(time.Now()),
+			Session: "cc_test",
+			Kind:    event.KindPrompt,
+			Data:    map[string]any{"prompt": "blocked"},
+		})
+		<-hold
+	})
+
+	out := &blockingWriter{started: make(chan struct{}, 1), release: make(chan struct{})}
+	t.Cleanup(func() { close(out.release) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- followEvents(ctx, out, io.Discard, false, false) }()
+
+	select {
+	case <-out.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the event write never started")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("followEvents: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("followEvents hung waiting for a blocked stdout write")
 	}
 }
 

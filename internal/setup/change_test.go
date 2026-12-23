@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -895,6 +896,60 @@ func TestDiffLargeMiddleFallsBack(t *testing.T) {
 	}
 }
 
+func TestDiffNamesResolvedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "dotfiles", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(realPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeTestFile(t, realPath, []byte("{}\n"), 0o600)
+
+	linkPath := filepath.Join(dir, "settings.json")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	diff := (Change{
+		Path: linkPath,
+		Old:  []byte("{}\n"),
+		New:  []byte("{\n  \"a\": 1\n}\n"),
+	}).Diff()
+
+	if !strings.Contains(diff, "--- "+realPath+"\n") {
+		t.Errorf("diff old header does not name the resolved file:\n%s", diff)
+	}
+	if !strings.Contains(diff, "+++ "+realPath+"\n") {
+		t.Errorf("diff new header does not name the resolved file:\n%s", diff)
+	}
+	if strings.Contains(diff, "--- "+linkPath+"\n") || strings.Contains(diff, "+++ "+linkPath+"\n") {
+		t.Errorf("diff names the symlink instead of its target:\n%s", diff)
+	}
+}
+
+func TestDiffSanitizesControlCharacters(t *testing.T) {
+	const path = "/home/user/.claude/settings.json"
+	change := Change{
+		Path: path,
+		Old:  []byte("{\n"),
+		New:  []byte("{\n  \"x\": \"\x1b[31mred\x1b[0m\"\n}\n"),
+	}
+
+	diff := change.Diff()
+	if strings.ContainsRune(diff, '\x1b') {
+		t.Errorf("diff contains a raw escape character:\n%q", diff)
+	}
+	if !strings.Contains(diff, `\x1b[31mred\x1b[0m`) {
+		t.Errorf("diff does not show the escaped sequence:\n%q", diff)
+	}
+
+	// A path can carry an escape sequence too, so the header is sanitised.
+	evilPath := "/home/user/\x1b[2Jsettings.json"
+	headerDiff := (Change{Path: evilPath, New: []byte("x\n")}).Diff()
+	if strings.ContainsRune(headerDiff, '\x1b') {
+		t.Errorf("diff header contains a raw escape character:\n%q", headerDiff)
+	}
+}
+
 func assertMode(t *testing.T, path string, want os.FileMode) {
 	t.Helper()
 	info, err := os.Stat(path)
@@ -903,5 +958,65 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 	}
 	if got := info.Mode().Perm(); got != want {
 		t.Errorf("mode of %s = %04o, want %04o", path, got, want)
+	}
+}
+
+func TestApplyKeepsNewestTenBackupsPerFile(t *testing.T) {
+	root := t.TempDir()
+	backupDir := filepath.Join(root, "backups")
+	path := filepath.Join(root, "settings.json")
+	other := filepath.Join(root, "other.json")
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	content := []byte("v0\n")
+	writeTestFile(t, path, content, 0o600)
+	var written []string
+	for i := 1; i <= 12; i++ {
+		next := []byte("v" + strconv.Itoa(i) + "\n")
+		backup, err := Apply(Change{Path: path, Old: content, New: next}, backupDir, now.Add(time.Duration(i)*time.Minute))
+		if err != nil {
+			t.Fatalf("Apply %d: %v", i, err)
+		}
+		written = append(written, backup)
+		content = next
+	}
+
+	// The two oldest backups are gone; the newest ten remain.
+	for i, backup := range written {
+		_, statErr := os.Stat(backup)
+		exists := statErr == nil
+		if i < 2 && exists {
+			t.Errorf("old backup %d (%s) still exists", i, backup)
+		}
+		if i >= 2 && !exists {
+			t.Errorf("new backup %d (%s) was deleted: %v", i, backup, statErr)
+		}
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		t.Fatalf("read backups: %v", err)
+	}
+	count := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "settings.json.") && strings.HasSuffix(entry.Name(), ".bak") {
+			count++
+		}
+	}
+	if count != 10 {
+		t.Errorf("settings.json backups kept = %d, want 10", count)
+	}
+
+	// A backup for a different file is counted separately.
+	otherContent := []byte("o0\n")
+	writeTestFile(t, other, otherContent, 0o600)
+	otherBackup, err := Apply(Change{Path: other, Old: otherContent, New: []byte("o1\n")}, backupDir, now)
+	if err != nil {
+		t.Fatalf("apply other: %v", err)
+	}
+	if _, err := os.Stat(otherBackup); err != nil {
+		t.Errorf("other file backup missing: %v", err)
+	}
+	if _, err := os.Stat(written[2]); err != nil {
+		t.Errorf("other file's backup pruned settings.json history: %v", err)
 	}
 }

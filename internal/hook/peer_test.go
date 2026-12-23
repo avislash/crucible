@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -114,16 +115,6 @@ func TestMainDoesNotSendToInsecureFolder(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	accepted := make(chan struct{}, 1)
-	go func() {
-		conn, acceptErr := ln.Accept()
-		if acceptErr != nil {
-			return
-		}
-		accepted <- struct{}{}
-		_ = conn.Close()
-	}()
-
 	originalStdin := os.Stdin
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -139,12 +130,10 @@ func TestMainDoesNotSendToInsecureFolder(t *testing.T) {
 		_ = r.Close()
 	})
 
+	dials := withDialCounter(t)
 	Main()
-
-	select {
-	case <-accepted:
-		t.Fatal("hook connected to a socket in a 0777 runtime folder")
-	case <-time.After(100 * time.Millisecond):
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("hook dialed %d times into a 0777 runtime folder, want 0", got)
 	}
 }
 
@@ -178,22 +167,19 @@ func listenEvents(t *testing.T, runtimeDir string) net.Listener {
 	return ln
 }
 
-func assertNoConnection(t *testing.T, ln net.Listener) {
+// withDialCounter installs a dial seam that counts calls, so a test can assert
+// that a refused hook made no connection without sleeping.
+func withDialCounter(t *testing.T) *atomic.Int32 {
 	t.Helper()
-	accepted := make(chan struct{}, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		accepted <- struct{}{}
-		_ = conn.Close()
-	}()
-	select {
-	case <-accepted:
-		t.Fatal("hook connected to a socket it should have refused")
-	case <-time.After(100 * time.Millisecond):
+	var dials atomic.Int32
+	original := dialEvents
+	dialEvents = func(ctx context.Context, path string) (net.Conn, error) {
+		dials.Add(1)
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", path)
 	}
+	t.Cleanup(func() { dialEvents = original })
+	return &dials
 }
 
 func TestMainDoesNotSendToOtherOwnedFolder(t *testing.T) {
@@ -212,14 +198,17 @@ func TestMainDoesNotSendToOtherOwnedFolder(t *testing.T) {
 	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
 		t.Fatalf("create runtime folder: %v", err)
 	}
-	ln := listenEvents(t, runtimeDir)
+	listenEvents(t, runtimeDir)
 
 	original := effectiveUID
 	effectiveUID = func() int { return original() + 1 }
 	t.Cleanup(func() { effectiveUID = original })
 
+	dials := withDialCounter(t)
 	runMainWithPipe(t)
-	assertNoConnection(t, ln)
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("hook dialed %d times into another user's folder, want 0", got)
+	}
 }
 
 func TestMainSendsWithInsecureParent(t *testing.T) {
@@ -285,8 +274,11 @@ func TestMainDoesNotSendToSymlinkedFolder(t *testing.T) {
 	if err := os.Symlink(realDir, runtimeDir); err != nil {
 		t.Fatalf("create symlink: %v", err)
 	}
-	ln := listenEvents(t, realDir)
+	listenEvents(t, realDir)
 
+	dials := withDialCounter(t)
 	runMainWithPipe(t)
-	assertNoConnection(t, ln)
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("hook dialed %d times through a symlinked folder, want 0", got)
+	}
 }

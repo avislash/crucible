@@ -48,9 +48,12 @@ func Serve(args []string, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	if err := localsvc.Run(ctx, localsvc.Config{
-		RuntimeDir:              runtimeDir,
-		OutboxPath:              outboxPath,
-		HubAddress:              hubURL,
+		RuntimeDir: runtimeDir,
+		OutboxPath: outboxPath,
+		HubAddress: hubURL,
+		// The load tool's fake hub is tokenless and on loopback. This is the
+		// explicit test-only opt-out from machine-token authentication.
+		InsecureNoAuth:          true,
 		OutboxMaxBytes:          capBytes,
 		ForwarderInitialBackoff: initial,
 		ForwarderMaxBackoff:     maxBackoff,

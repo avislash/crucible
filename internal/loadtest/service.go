@@ -86,10 +86,16 @@ type binaryService struct {
 }
 
 func startBinaryService(crucible, socketPath, hubURL string, env []string) (*binaryService, error) {
+	args := []string{"service", "run", "--hub", hubURL}
+	if hubURL != "" {
+		// The fake hub is tokenless and on loopback. The shipped command only
+		// forwards without a machine token under this explicit test flag.
+		args = append(args, "--insecure-no-auth")
+	}
 	// The process lifetime is managed with signals in Stop and Kill, so it is
 	// deliberately not tied to a cancellable context.
 	// #nosec G204 -- crucible is the operator-supplied path to the built binary.
-	cmd := exec.CommandContext(context.Background(), crucible, "service", "run", "--hub", hubURL)
+	cmd := exec.CommandContext(context.Background(), crucible, args...)
 	cmd.Env = env
 	cmd.SysProcAttr = childSysProcAttr()
 	logw := newTailBuffer(serviceLogLimit)

@@ -1,0 +1,19 @@
+# Keep the Docker build context minimal and make sure secrets are never sent
+# to the Docker daemon. The hub image is built from the repository root
+# (see deploy/hub/Dockerfile).
+.git
+.github
+docs
+dist
+testdata
+
+# Hub runtime configuration and secrets; the image only needs the Go package
+# and the Compose template, which the Dockerfile copies explicitly.
+deploy/hub/.env
+deploy/hub/secrets/
+**/*.key
+
+# Build artifacts and dependencies that are not part of the Go build.
+/crucible
+web/node_modules
+**/node_modules

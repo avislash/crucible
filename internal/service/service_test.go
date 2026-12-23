@@ -23,7 +23,9 @@ import (
 	"github.com/avislash/crucible/internal/session"
 )
 
-const testTimeout = 10 * time.Second
+// testTimeout is deliberately generous: large hook payloads take much longer
+// to convert and encode when the machine is loaded and the race detector is on.
+const testTimeout = 60 * time.Second
 
 // TestMain lets the test binary act as a session holder when the service starts
 // it, so service tests can run the real holder protocol without building the
@@ -79,8 +81,16 @@ func runFakeHolder() {
 		os.Exit(1)
 	}
 	_ = os.Chmod(sockPath, 0o600) // #nosec G302,G703 -- socket mode under test
-	// Give the service's readiness dial time to succeed, then fail.
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the service's readiness dial instead of sleeping for a fixed
+	// interval: the first accepted connection proves the service has seen the
+	// socket, however loaded the machine is. The deadline is only a guard
+	// against a service that never dials.
+	if ul, ok := ln.(*net.UnixListener); ok {
+		_ = ul.SetDeadline(time.Now().Add(10 * time.Second))
+	}
+	if conn, acceptErr := ln.Accept(); acceptErr == nil {
+		_ = conn.Close()
+	}
 	_ = ln.Close()
 	fmt.Fprintf(os.Stderr, "fake holder failed: \x1b[31mred\x1b[0m %s",
 		strings.Repeat("Z", holderStderrCap*2))

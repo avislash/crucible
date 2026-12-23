@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -631,9 +632,14 @@ func TestIsCrucibleCommand(t *testing.T) {
 		{"quoted crucible", "'/usr/local/bin/crucible'" + suffix, true},
 		{"versioned crucible", "'/opt/crucible/0.2.0/bin/crucible'" + suffix, true},
 		{"windows-style name", "'/opt/crucible.exe'" + suffix, true},
+		{"release artifact name", "'/opt/crucible-linux-amd64'" + suffix, true},
+		{"release artifact underscore", "'/opt/crucible_darwin_arm64'" + suffix, true},
+		{"release artifact exe", "'/opt/crucible-windows-amd64.exe'" + suffix, true},
 		{"escaped quote", `'/home/me/it'\''s/crucible'` + suffix, true},
 		{"unquoted", "/usr/local/bin/crucible" + suffix, false},
 		{"different program", "'/opt/x/not-crucible'" + suffix, false},
+		{"different program with artifact name", "'/opt/x/not-crucible-linux-amd64'" + suffix, false},
+		{"crucible-like without separator", "'/opt/crucible2'" + suffix, false},
 		{"other program", "'/usr/bin/other'" + suffix, false},
 		{"relative path", "'relative/crucible'" + suffix, false},
 		{"extra space", "'/usr/local/bin/crucible'  hook >/dev/null 2>&1 || true", false},
@@ -647,6 +653,60 @@ func TestIsCrucibleCommand(t *testing.T) {
 				t.Errorf("isCrucibleCommand(%q) = %v, want %v", tt.command, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestClaudeVersionedBinaryNameIsCurrentAndRemovable checks a binary whose
+// file name is a release artifact (crucible-linux-amd64) rather than plain
+// crucible: a second add is a no-op, and remove recognises the hooks by their
+// command shape even without the saved entries.
+func TestClaudeVersionedBinaryNameIsCurrentAndRemovable(t *testing.T) {
+	env := testEnv(t)
+	env.BinaryPath = filepath.Join(env.Home, "bin", "crucible-linux-amd64")
+	path := testPath(env)
+	writeSettings(t, path, []byte("{}\n"), 0o600)
+	adapter := NewClaude(env)
+	target := applyAddPlan(t, env, adapter, path, nil)
+
+	changes, _, err := adapter.PlanAdd(AddOptions{
+		SettingsPath: path,
+		Previous:     target,
+		Answers:      Answers{Hooks: true},
+		Now:          time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("second PlanAdd: %v", err)
+	}
+	if len(changes) != 0 {
+		t.Errorf("second PlanAdd returned %d changes, want none", len(changes))
+	}
+	backups, err := filepath.Glob(filepath.Join(env.BackupDir(), "*.bak"))
+	if err != nil {
+		t.Fatalf("glob backups: %v", err)
+	}
+	if len(backups) != 1 {
+		t.Errorf("backups = %v, want one; a second add must not write another", backups)
+	}
+
+	// Clear the recorded entries: the installed command shape alone must let
+	// remove find and delete the hooks.
+	noEntries := *target
+	noEntries.Entries = nil
+	noEntries.BackupPath = ""
+	changes, err = adapter.PlanRemove(
+		Record{Targets: map[string]*Target{path: &noEntries}},
+		RemoveOptions{SettingsPath: path},
+	)
+	if err != nil {
+		t.Fatalf("PlanRemove without entries: %v", err)
+	}
+	for _, change := range changes {
+		if _, applyErr := setup.Apply(change, env.BackupDir(), time.Now()); applyErr != nil {
+			t.Fatalf("Apply: %v", applyErr)
+		}
+	}
+	if got := readSettings(t, path); bytes.Contains(got, []byte(claudeHookSuffix)) {
+		t.Errorf("hooks remain after remove by command shape:\n%s", got)
 	}
 }
 
@@ -840,30 +900,42 @@ func TestClaudeInstallsEveryEventAndMatcher(t *testing.T) {
 }
 
 func TestIsTemporaryBinaryPath(t *testing.T) {
-	temp := os.TempDir()
+	const home = "/home/test-user"
 	tests := []struct {
-		name string
-		path string
-		want bool
+		name   string
+		home   string
+		tmpdir string
+		path   string
+		want   bool
 	}{
-		{"under temp", filepath.Join(temp, "crucible"), true},
-		{"go-build under temp", filepath.Join(temp, "go-build123", "exe", "crucible"), true},
-		{"go-build elsewhere", "/opt/go-build123/exe/crucible", true},
-		{"go-builder folder", "/home/user/src/go-builder/bin/crucible", false},
-		{"go-build without digits", "/opt/go-build/exe/crucible", false},
-		{"go-build with letters", "/opt/go-buildXYZ/exe/crucible", false},
-		{"tmp", "/tmp/crucible", true},
-		{"var tmp", "/var/tmp/crucible", true},
-		{"private tmp", "/private/tmp/crucible", true},
-		{"private var folders", "/private/var/folders/xy/crucible", true},
-		{"var folders", "/var/folders/xy/crucible", true},
-		{"normal path", "/usr/local/bin/crucible", false},
-		{"versioned path", "/opt/crucible/0.2.0/bin/crucible", false},
+		{"under temp", home, "/tmp", filepath.Join("/tmp", "crucible"), true},
+		{"go-build under temp", home, "/tmp", filepath.Join("/tmp", "go-build123", "exe", "crucible"), true},
+		{"go-build elsewhere", home, "/tmp", "/opt/go-build123/exe/crucible", true},
+		{"go-builder folder", home, "/tmp", "/home/user/src/go-builder/bin/crucible", false},
+		{"go-build without digits", home, "/tmp", "/opt/go-build/exe/crucible", false},
+		{"go-build with letters", home, "/tmp", "/opt/go-buildXYZ/exe/crucible", false},
+		{"tmp", home, "/tmp", "/tmp/crucible", true},
+		{"var tmp", home, "/tmp", "/var/tmp/crucible", true},
+		{"private tmp", home, "/tmp", "/private/tmp/crucible", true},
+		{"private var folders", home, "/tmp", "/private/var/folders/xy/crucible", true},
+		{"var folders", home, "/tmp", "/var/folders/xy/crucible", true},
+		{"dev shm", home, "/tmp", "/dev/shm/crucible", true},
+		{"run user", home, "/tmp", filepath.Join("/run/user", strconv.Itoa(currentUID()), "crucible"), true},
+		{"normal path", home, "/tmp", "/usr/local/bin/crucible", false},
+		{"versioned path", home, "/tmp", "/opt/crucible/0.2.0/bin/crucible", false},
+		// When TMPDIR names the home folder itself, the home folder is not
+		// temporary: otherwise every binary under home would be refused. A
+		// binary elsewhere under a hard-coded temp folder is still refused.
+		{"home equals tmpdir", "/tmp", "/tmp", "/tmp/crucible", false},
+		{"home equals tmpdir normal path", "/tmp", "/tmp", "/usr/local/bin/crucible", false},
+		{"home equals tmpdir var tmp", "/tmp", "/tmp", "/var/tmp/crucible", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", tt.home)
+			t.Setenv("TMPDIR", tt.tmpdir)
 			if got := isTemporaryBinaryPath(tt.path); got != tt.want {
-				t.Errorf("isTemporaryBinaryPath(%q) = %v, want %v", tt.path, got, tt.want)
+				t.Errorf("isTemporaryBinaryPath(%q) with HOME=%q TMPDIR=%q = %v, want %v", tt.path, tt.home, tt.tmpdir, got, tt.want)
 			}
 		})
 	}
@@ -877,6 +949,7 @@ func TestIsTemporaryBinaryPathFixedDirs(t *testing.T) {
 		t.Skipf("no /dev/shm: %v", err)
 	}
 	defer func() { _ = os.RemoveAll(base) }()
+	t.Setenv("HOME", "/home/test-user")
 	t.Setenv("TMPDIR", base)
 
 	if !isTemporaryBinaryPath(filepath.Join(base, "crucible")) {
@@ -909,6 +982,7 @@ func TestIsTemporaryBinaryPathResolved(t *testing.T) {
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
+	t.Setenv("HOME", "/home/test-user")
 	t.Setenv("TMPDIR", linkDir)
 
 	binary := filepath.Join(realDir, "crucible")
@@ -925,6 +999,7 @@ func TestIsTemporaryBinaryPathResolvedBinary(t *testing.T) {
 		t.Skipf("no /dev/shm: %v", err)
 	}
 	defer func() { _ = os.RemoveAll(linkDir) }()
+	t.Setenv("HOME", "/home/test-user")
 	t.Setenv("TMPDIR", "/tmp")
 
 	target := filepath.Join(t.TempDir(), "crucible")
@@ -941,6 +1016,74 @@ func TestIsTemporaryBinaryPathResolvedBinary(t *testing.T) {
 	}
 }
 
+// TestIsTemporaryBinaryPathIgnoresRootAndHomeTMPDIR checks that a TMPDIR of
+// "/" or of the home folder does not make every binary temporary.
+func TestIsTemporaryBinaryPathIgnoresRootAndHomeTMPDIR(t *testing.T) {
+	const home = "/home/test-user"
+	tempHome := t.TempDir()
+
+	t.Setenv("TMPDIR", string(filepath.Separator))
+	if isTemporaryBinaryPathForHome(filepath.Join(home, "bin", "crucible"), home) {
+		t.Error("a binary under home was refused while TMPDIR was /")
+	}
+	if isTemporaryBinaryPathForHome("/usr/local/bin/crucible", home) {
+		t.Error("a binary outside home was refused while TMPDIR was /")
+	}
+
+	t.Setenv("TMPDIR", home)
+	if isTemporaryBinaryPathForHome(filepath.Join(home, "bin", "crucible"), home) {
+		t.Error("a binary under home was refused while TMPDIR was the home folder")
+	}
+
+	// A real temporary folder under home is still refused.
+	tmp := filepath.Join(home, "tmp")
+	t.Setenv("TMPDIR", tmp)
+	if !isTemporaryBinaryPathForHome(filepath.Join(tmp, "crucible"), home) {
+		t.Errorf("a binary under TMPDIR %q was not refused", tmp)
+	}
+
+	// A home folder that itself sits under a temporary folder (as t.TempDir
+	// does) must still be usable.
+	for _, dir := range []string{string(filepath.Separator), tempHome} {
+		t.Setenv("TMPDIR", dir)
+		if isTemporaryBinaryPathForHome(filepath.Join(tempHome, "bin", "crucible"), tempHome) {
+			t.Errorf("a binary under temp home %q was refused while TMPDIR was %q", tempHome, dir)
+		}
+	}
+}
+
+// TestClaudeAllowsBinaryWhenTMPDIRIsRootOrHome checks the adapter end to end
+// with a TMPDIR that would otherwise refuse its binary.
+func TestClaudeAllowsBinaryWhenTMPDIRIsRootOrHome(t *testing.T) {
+	const home = "/home/test-user"
+	binary := filepath.Join(home, "bin", "crucible")
+	settingsPath := filepath.Join(home, ".claude", "settings.json")
+	tempHome := t.TempDir()
+
+	for _, tmp := range []string{string(filepath.Separator), home} {
+		t.Run("TMPDIR="+tmp, func(t *testing.T) {
+			t.Setenv("TMPDIR", tmp)
+			adapter := NewClaude(Env{Home: home, BinaryPath: binary})
+			if _, _, err := adapter.PlanAdd(AddOptions{SettingsPath: settingsPath, Now: time.Now()}); err != nil {
+				t.Fatalf("PlanAdd with TMPDIR %q: %v", tmp, err)
+			}
+		})
+	}
+
+	// The same holds when the home folder is itself under a temporary folder.
+	t.Setenv("TMPDIR", tempHome)
+	adapter := NewClaude(Env{
+		Home:       tempHome,
+		BinaryPath: filepath.Join(tempHome, "bin", "crucible"),
+	})
+	if _, _, err := adapter.PlanAdd(AddOptions{
+		SettingsPath: filepath.Join(tempHome, ".claude", "settings.json"),
+		Now:          time.Now(),
+	}); err != nil {
+		t.Fatalf("PlanAdd with a temp home and TMPDIR=home: %v", err)
+	}
+}
+
 func TestClaudeRefusesTemporaryBinary(t *testing.T) {
 	home := t.TempDir()
 	path := testPath(Env{Home: home})
@@ -952,6 +1095,8 @@ func TestClaudeRefusesTemporaryBinary(t *testing.T) {
 	}{
 		{"under temp", filepath.Join(t.TempDir(), "crucible")},
 		{"go-build element", "/opt/go-build123/exe/crucible"},
+		{"dev shm", "/dev/shm/crucible"},
+		{"run user", filepath.Join("/run/user", strconv.Itoa(currentUID()), "crucible")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

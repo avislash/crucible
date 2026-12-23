@@ -75,6 +75,7 @@ var knownGapReasons = map[string]struct{}{
 	"incomplete":   {},
 	"late":         {},
 	"shutdown":     {},
+	"unrecorded":   {},
 }
 
 // ValidGapReason reports whether reason is a known gap label.
@@ -214,11 +215,13 @@ func (e Event) Validate() error {
 	if e.Machine == "" {
 		return errors.New("event: machine is required")
 	}
-	// Only a gap event may be sessionless: it is recorded when the events it
-	// stands for could not be attributed (for example a hook refused before it
-	// was read). The field is encoded as JSON null in that case.
+	// A gap event may be sessionless: it is recorded when the events it stands
+	// for could not be attributed (for example a hook refused before it was
+	// read). A gateway event may be sessionless only when it says so explicitly
+	// with data.unlinked: the call carried neither the session header nor a
+	// metadata session id. The field is encoded as JSON null in both cases.
 	if e.Session == "" {
-		if e.Kind != KindGap {
+		if e.Kind != KindGap && !isUnlinkedGatewayEvent(e) {
 			return errors.New("event: session is required")
 		}
 	} else if !validSession(e.Session) {
@@ -250,6 +253,19 @@ func (e Event) Validate() error {
 		}
 	}
 	return nil
+}
+
+// isUnlinkedGatewayEvent reports whether e is a gateway kind allowed to have no
+// session because the model call could not be linked to a Claude session. The
+// gateway sets data.unlinked to true in that case, so the absence is explicit
+// rather than an accident.
+func isUnlinkedGatewayEvent(e Event) bool {
+	switch e.Kind {
+	case KindModelRequest, KindModelResponse, KindToolIntent:
+		unlinked, ok := e.Data["unlinked"].(bool)
+		return ok && unlinked
+	}
+	return false
 }
 
 // timestampLayout is RFC 3339 with exactly milliseconds in UTC, as in the

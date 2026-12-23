@@ -20,7 +20,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/avislash/crucible/internal/clientcfg"
 	"github.com/avislash/crucible/internal/harness"
+	"github.com/avislash/crucible/internal/unit"
 )
 
 func testHarnessDeps(home string) harnessDeps {
@@ -35,6 +37,9 @@ func testHarnessDeps(home string) harnessDeps {
 		Now: func() time.Time {
 			return time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 		},
+		Platform:  unit.Linux,
+		Manager:   &fakeManager{platform: unit.Linux, active: true},
+		RelayTest: func(context.Context, string) error { return nil },
 	}
 }
 
@@ -1395,6 +1400,144 @@ func TestHarnessConcurrentAdds(t *testing.T) {
 	}
 }
 
+// TestHarnessRemoveRemovesCreatedParentFolder checks that remove deletes the
+// empty settings folder only when crucible created it.
+func TestHarnessRemoveRemovesCreatedParentFolder(t *testing.T) {
+	t.Run("crucible created the folder", func(t *testing.T) {
+		home := t.TempDir()
+		parent := filepath.Join(home, ".claude")
+		path := filepath.Join(parent, "settings.json")
+		if _, err := os.Stat(parent); !os.IsNotExist(err) {
+			t.Fatalf("the test folder exists before add (err = %v)", err)
+		}
+		deps := testHarnessDeps(home)
+
+		if code, _, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes"); code != 0 {
+			t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("add did not create %s: %v", path, err)
+		}
+		if code, _, stderr := runHarnessCommand(t, deps, "harness", "remove", "claude", "--yes"); code != 0 {
+			t.Fatalf("remove exit = %d; stderr = %q", code, stderr)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("the settings file still exists (err = %v)", err)
+		}
+		if _, err := os.Stat(parent); !os.IsNotExist(err) {
+			t.Errorf("remove left the empty folder it created (err = %v)", err)
+		}
+	})
+
+	t.Run("user created the folder", func(t *testing.T) {
+		home := t.TempDir()
+		parent := filepath.Join(home, ".claude")
+		path := filepath.Join(parent, "settings.json")
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		deps := testHarnessDeps(home)
+
+		if code, _, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes"); code != 0 {
+			t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+		}
+		if code, _, stderr := runHarnessCommand(t, deps, "harness", "remove", "claude", "--yes"); code != 0 {
+			t.Fatalf("remove exit = %d; stderr = %q", code, stderr)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("the settings file still exists (err = %v)", err)
+		}
+		if _, err := os.Stat(parent); err != nil {
+			t.Errorf("remove deleted the user's folder: %v", err)
+		}
+	})
+}
+
+// TestHarnessAddSaveStateFailureMessage checks that a failed state save after
+// the settings file was written says so plainly, and that a second add repairs
+// the missing record.
+func TestHarnessAddSaveStateFailureMessage(t *testing.T) {
+	home := t.TempDir()
+	path := defaultSettingsPath(home)
+	writeTestSettings(t, path, []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.SaveState = func(harness.Env, *harness.State) error {
+		return errors.New("simulated state save failure")
+	}
+
+	code, _, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes")
+	if code != 1 {
+		t.Fatalf("add exit = %d, want 1; stderr = %q", code, stderr)
+	}
+	for _, want := range []string{"hooks are installed", "record", "again"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr = %q, want it to contain %q", stderr, want)
+		}
+	}
+	if !bytes.Contains(readTestSettings(t, path), []byte("hook >/dev/null 2>&1 || true")) {
+		t.Error("the hooks were not installed before the state save failed")
+	}
+	state, err := harness.LoadState(deps.Env)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if state.Target("claude", path) != nil {
+		t.Error("a failed state save left a record")
+	}
+
+	deps.SaveState = nil
+	if code, _, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes"); code != 0 {
+		t.Fatalf("repair add exit = %d; stderr = %q", code, stderr)
+	}
+	state, err = harness.LoadState(deps.Env)
+	if err != nil {
+		t.Fatalf("LoadState after repair: %v", err)
+	}
+	if state.Target("claude", path) == nil {
+		t.Error("the second add did not save the missing record")
+	}
+}
+
+// TestHarnessAddPrunesOldBackups checks that add prunes old backups no record
+// points at and keeps newer ones.
+func TestHarnessAddPrunesOldBackups(t *testing.T) {
+	home := t.TempDir()
+	path := defaultSettingsPath(home)
+	writeTestSettings(t, path, []byte("{}\n"), 0o600)
+
+	backupDir := filepath.Join(home, ".config", "crucible", "backups")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatalf("mkdir backups: %v", err)
+	}
+	stale := filepath.Join(backupDir, "settings.json.stale.bak")
+	fresh := filepath.Join(backupDir, "settings.json.fresh.bak")
+	for _, fixture := range []string{stale, fresh} {
+		if err := os.WriteFile(fixture, []byte("backup\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", fixture, err)
+		}
+	}
+	old := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatalf("chtimes stale: %v", err)
+	}
+	recent := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(fresh, recent, recent); err != nil {
+		t.Fatalf("chtimes fresh: %v", err)
+	}
+
+	deps := testHarnessDeps(home)
+	if code, _, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes"); code != 0 {
+		t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+	}
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("the old unreferenced backup still exists (err = %v)", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("the newer backup was pruned: %v", err)
+	}
+}
+
 func writeRawCLIState(t *testing.T, home, data string) {
 	t.Helper()
 	path := filepath.Join(home, ".config", "crucible", "harnesses.json")
@@ -1422,4 +1565,276 @@ func buildCrucibleBinary(t *testing.T, name string) string {
 		t.Fatalf("go build: %v\n%s", err, output)
 	}
 	return path
+}
+
+// putCrucibleOnPath makes the `crucible` name resolve through PATH for alias
+// tests without building a binary. Tests using it must not run in parallel.
+func putCrucibleOnPath(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	exe := filepath.Join(bin, "crucible")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { // #nosec G306 -- test fixture must be executable.
+		t.Fatalf("write fake crucible: %v", err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestHarnessAddAliasInstallsAndRemoveRestoresByteForByte(t *testing.T) {
+	home := t.TempDir()
+	putCrucibleOnPath(t)
+	bashrc := filepath.Join(home, ".bashrc")
+	original := []byte("# user rc\nexport FOO=1\nalias ll='ls -l'\n")
+	writeTestSettings(t, bashrc, original, 0o644)
+	path := defaultSettingsPath(home)
+	writeTestSettings(t, path, []byte("{}\n"), 0o600)
+
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/bash"
+	code, stdout, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes")
+	if code != 0 {
+		t.Fatalf("add exit = %d; stdout = %q; stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "alias") || !strings.Contains(stdout, bashrc) {
+		t.Errorf("add stdout = %q, want alias install preview with %s", stdout, bashrc)
+	}
+	installed := readTestSettings(t, bashrc)
+	wantBlock := "# >>> crucible >>>\nalias claude='crucible run claude'\n# <<< crucible <<<\n"
+	if !bytes.Contains(installed, []byte(wantBlock)) {
+		t.Errorf(".bashrc = %q, want plain alias block %q", installed, wantBlock)
+	}
+	if bytes.Contains(installed, []byte("$-")) {
+		t.Errorf(".bashrc has an interactive guard:\n%s", installed)
+	}
+	if !bytes.HasPrefix(installed, original) {
+		t.Errorf(".bashrc lost the user's lines:\n got %q\nwant prefix %q", installed, original)
+	}
+	// The original file was backed up before editing.
+	backups, err := os.ReadDir(filepath.Join(home, ".config", "crucible", "backups"))
+	if err != nil {
+		t.Fatalf("read backups: %v", err)
+	}
+	foundBackup := false
+	for _, entry := range backups {
+		if strings.HasPrefix(entry.Name(), ".bashrc.") && strings.HasSuffix(entry.Name(), ".bak") {
+			data, readErr := os.ReadFile(filepath.Join(home, ".config", "crucible", "backups", entry.Name())) // #nosec G304 -- test path
+			if readErr == nil && bytes.Equal(data, original) {
+				foundBackup = true
+			}
+		}
+	}
+	if !foundBackup {
+		t.Error("no .bashrc backup matching the original was written")
+	}
+	answers, err := clientcfg.LoadAnswers()
+	if err != nil {
+		t.Fatalf("load answers: %v", err)
+	}
+	if !answers.ClaudeAlias {
+		t.Errorf("answers.ClaudeAlias = false, want the installation choice recorded")
+	}
+
+	code, stdout, stderr = runHarnessCommand(t, deps, "harness", "remove", "claude", "--yes")
+	if code != 0 {
+		t.Fatalf("remove exit = %d; stdout = %q; stderr = %q", code, stdout, stderr)
+	}
+	if got := readTestSettings(t, bashrc); !bytes.Equal(got, original) {
+		t.Errorf("remove did not restore .bashrc byte for byte:\n got %q\nwant %q", got, original)
+	}
+	stateData := readFileOrEmpty(t, filepath.Join(home, ".config", "crucible", "harnesses.json"))
+	var state struct {
+		Harnesses map[string]json.RawMessage `json:"harnesses"`
+	}
+	if len(stateData) > 0 {
+		if err := json.Unmarshal(stateData, &state); err != nil {
+			t.Fatalf("decode state: %v", err)
+		}
+		if _, ok := state.Harnesses["claude"]; ok {
+			t.Errorf("state still records claude after remove: %s", stateData)
+		}
+	}
+}
+
+func TestHarnessAliasUsesBashAliasesWhenSourced(t *testing.T) {
+	home := t.TempDir()
+	putCrucibleOnPath(t)
+	bashrc := filepath.Join(home, ".bashrc")
+	original := []byte("if [ -f ~/.bash_aliases ]; then\n    . ~/.bash_aliases\nfi\n")
+	writeTestSettings(t, bashrc, original, 0o644)
+	writeTestSettings(t, defaultSettingsPath(home), []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/bash"
+
+	if code, _, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes"); code != 0 {
+		t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+	}
+	if got := readTestSettings(t, bashrc); !bytes.Equal(got, original) {
+		t.Errorf(".bashrc changed although it sources .bash_aliases:\n%q", got)
+	}
+	aliases := filepath.Join(home, ".bash_aliases")
+	data, err := os.ReadFile(aliases) //nolint:gosec // test fixture path.
+	if err != nil {
+		t.Fatalf("read .bash_aliases: %v", err)
+	}
+	if !bytes.Contains(data, []byte("alias claude='crucible run claude'")) {
+		t.Errorf(".bash_aliases = %q, want the alias block", data)
+	}
+
+	if code, _, stderr := runHarnessCommand(t, deps, "harness", "remove", "claude", "--yes"); code != 0 {
+		t.Fatalf("remove exit = %d; stderr = %q", code, stderr)
+	}
+	if _, err := os.Stat(aliases); !os.IsNotExist(err) {
+		t.Errorf(".bash_aliases still exists after remove: %v", err)
+	}
+}
+
+func TestHarnessAliasSkipsOtherShells(t *testing.T) {
+	home := t.TempDir()
+	bashrc := filepath.Join(home, ".bashrc")
+	original := []byte("# user rc\n")
+	writeTestSettings(t, bashrc, original, 0o644)
+	writeTestSettings(t, defaultSettingsPath(home), []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/zsh"
+
+	code, stdout, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes")
+	if code != 0 {
+		t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "aliases aren't set up for that shell yet") {
+		t.Errorf("stdout = %q, want the non-bash skip notice", stdout)
+	}
+	if got := readTestSettings(t, bashrc); !bytes.Equal(got, original) {
+		t.Errorf(".bashrc changed for a zsh user: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".bash_aliases")); !os.IsNotExist(err) {
+		t.Errorf(".bash_aliases was created for a zsh user: %v", err)
+	}
+}
+
+func TestHarnessAliasPromptRecordsChoice(t *testing.T) {
+	home := t.TempDir()
+	putCrucibleOnPath(t)
+	bashrc := filepath.Join(home, ".bashrc")
+	original := []byte("# rc\n")
+	writeTestSettings(t, bashrc, original, 0o644)
+	writeTestSettings(t, defaultSettingsPath(home), []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/bash"
+	deps.Stdin = strings.NewReader("n\ny\n")
+
+	code, stdout, stderr := runHarnessCommand(t, deps, "harness", "add", "claude")
+	if code != 0 {
+		t.Fatalf("add exit = %d; stdout = %q; stderr = %q", code, stdout, stderr)
+	}
+	if got := readTestSettings(t, bashrc); !bytes.Equal(got, original) {
+		t.Errorf("declining the alias changed .bashrc: %q", got)
+	}
+	answers, err := clientcfg.LoadAnswers()
+	if err != nil {
+		t.Fatalf("load answers: %v", err)
+	}
+	if answers.ClaudeAlias {
+		t.Error("answers.ClaudeAlias = true after declining")
+	}
+
+	// A second interactive add offers it again and records yes.
+	deps.Stdin = strings.NewReader("y\n\n")
+	code, stdout, stderr = runHarnessCommand(t, deps, "harness", "add", "claude")
+	if code != 0 {
+		t.Fatalf("second add exit = %d; stdout = %q; stderr = %q", code, stdout, stderr)
+	}
+	if got := readTestSettings(t, bashrc); !bytes.Contains(got, []byte("alias claude='crucible run claude'")) {
+		t.Errorf(".bashrc = %q, want alias after accepting", got)
+	}
+	answers, err = clientcfg.LoadAnswers()
+	if err != nil {
+		t.Fatalf("load answers: %v", err)
+	}
+	if !answers.ClaudeAlias {
+		t.Error("answers.ClaudeAlias = false after accepting")
+	}
+}
+
+func TestHarnessAliasWarnsWhenCrucibleNotOnPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	writeTestSettings(t, filepath.Join(home, ".bashrc"), []byte("# rc\n"), 0o644)
+	writeTestSettings(t, defaultSettingsPath(home), []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/bash"
+	deps.Env.BinaryPath = "/opt/crucible/bin/crucible"
+
+	code, stdout, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes")
+	if code != 0 {
+		t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+	}
+	if !strings.Contains(stdout, "crucible is not on PATH") || !strings.Contains(stdout, "/opt/crucible/bin/crucible") {
+		t.Errorf("stdout = %q, want a PATH warning naming %s", stdout, "/opt/crucible/bin/crucible")
+	}
+	if strings.Contains(stdout, "install -m 0755") {
+		t.Errorf("stdout = %q, suggested an install into ~/.local/bin although it is not on PATH", stdout)
+	}
+}
+
+func TestHarnessAliasSuggestsInstallWhenLocalBinOnPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PATH", filepath.Join(home, ".local", "bin"))
+	writeTestSettings(t, filepath.Join(home, ".bashrc"), []byte("# rc\n"), 0o644)
+	writeTestSettings(t, defaultSettingsPath(home), []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/bash"
+	deps.Env.BinaryPath = "/opt/crucible/bin/crucible"
+
+	code, stdout, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--yes")
+	if code != 0 {
+		t.Fatalf("add exit = %d; stderr = %q", code, stderr)
+	}
+	want := "install -m 0755 /opt/crucible/bin/crucible ~/.local/bin/crucible"
+	if !strings.Contains(stdout, want) {
+		t.Errorf("stdout = %q, want the suggested fix %q", stdout, want)
+	}
+}
+
+func TestHarnessAliasFlagsChangeChoiceAndRestoreByteForByte(t *testing.T) {
+	home := t.TempDir()
+	putCrucibleOnPath(t)
+	bashrc := filepath.Join(home, ".bashrc")
+	original := []byte("# user rc\nexport FOO=1\n")
+	writeTestSettings(t, bashrc, original, 0o644)
+	writeTestSettings(t, defaultSettingsPath(home), []byte("{}\n"), 0o600)
+	deps := testHarnessDeps(home)
+	deps.Env.Shell = "/bin/bash"
+
+	code, stdout, stderr := runHarnessCommand(t, deps, "harness", "add", "claude", "--alias", "--yes")
+	if code != 0 {
+		t.Fatalf("--alias exit = %d; stdout = %q; stderr = %q", code, stdout, stderr)
+	}
+	if !bytes.Contains(readTestSettings(t, bashrc), []byte("alias claude='crucible run claude'")) {
+		t.Errorf(".bashrc = %q, want the alias block", readTestSettings(t, bashrc))
+	}
+	answers, err := clientcfg.LoadAnswers()
+	if err != nil {
+		t.Fatalf("load answers: %v", err)
+	}
+	if !answers.ClaudeAlias || !answers.ClaudeAliasAsked {
+		t.Errorf("answers after --alias = %+v, want decided true", answers)
+	}
+
+	code, stdout, stderr = runHarnessCommand(t, deps, "harness", "add", "claude", "--no-alias", "--yes")
+	if code != 0 {
+		t.Fatalf("--no-alias exit = %d; stdout = %q; stderr = %q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "Remove the claude shell alias from "+bashrc) {
+		t.Errorf("stdout = %q, want alias removal preview naming %s", stdout, bashrc)
+	}
+	if got := readTestSettings(t, bashrc); !bytes.Equal(got, original) {
+		t.Errorf("--no-alias did not restore .bashrc byte for byte:\n got %q\nwant %q", got, original)
+	}
+	answers, err = clientcfg.LoadAnswers()
+	if err != nil {
+		t.Fatalf("load answers: %v", err)
+	}
+	if answers.ClaudeAlias || !answers.ClaudeAliasAsked {
+		t.Errorf("answers after --no-alias = %+v, want decided false", answers)
+	}
 }

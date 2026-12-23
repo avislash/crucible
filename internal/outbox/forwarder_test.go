@@ -267,12 +267,13 @@ func TestForwarderDeliversInOrderWhenHubReturns(t *testing.T) {
 		Log:            io.Discard,
 	})
 
-	time.Sleep(60 * time.Millisecond)
+	// Wait for the first attempt instead of guessing how long the forwarder
+	// takes to start; a fixed sleep is too short on a loaded machine.
+	waitFor(t, 5*time.Second, "the forwarder to try the hub while it is off", func() bool {
+		return fake.attemptCount() > 0
+	})
 	if got := len(fake.receivedEvents()); got != 0 {
 		t.Fatalf("hub received %d events while off", got)
-	}
-	if fake.attemptCount() == 0 {
-		t.Fatal("forwarder did not try the hub while it was off")
 	}
 
 	fake.setOn(true)
@@ -345,13 +346,13 @@ func TestForwarderBacksOffOnServerErrors(t *testing.T) {
 		Log:            io.Discard,
 	})
 
-	time.Sleep(200 * time.Millisecond)
-	attempts := fake.attemptCount()
-	if attempts < 2 {
-		t.Fatalf("forwarder made %d attempts in 200 ms; want at least 2", attempts)
-	}
-	if attempts > 20 {
-		t.Fatalf("forwarder made %d attempts in 200 ms; that is a busy loop", attempts)
+	// Wait for the retry rather than sleeping for a fixed window: under load
+	// the forwarder can need longer than 200 ms to make its second attempt.
+	waitFor(t, 5*time.Second, "the forwarder to retry after a server error", func() bool {
+		return fake.attemptCount() >= 2
+	})
+	if attempts := fake.attemptCount(); attempts > 20 {
+		t.Fatalf("forwarder made %d attempts; that is a busy loop", attempts)
 	}
 
 	fake.setFail(false)
@@ -1238,6 +1239,55 @@ func TestInflightClearedAfterSend(t *testing.T) {
 	from, to := ob.inflightRange()
 	if from != 0 || to != 0 {
 		t.Errorf("in-flight range after send = [%d, %d], want cleared", from, to)
+	}
+}
+
+// TestForwarderClearsInflightAfterCorruptReject checks that replacing a corrupt
+// row clears the in-flight range before the next fetch. A stale range would
+// only delay one age trim, so no end-to-end assertion catches it; the test hook
+// observes the range at the moment the replacement finishes.
+func TestForwarderClearsInflightAfterCorruptReject(t *testing.T) {
+	ob := newTestOutbox(t, nil)
+
+	badID := event.NewID()
+	ts := time.Now().UTC().Format(tsLayout)
+	if _, err := ob.db.ExecContext(context.Background(), `INSERT INTO events
+		(id, ts, machine, session, parent_session, harness, kind, source, target, span, data, compressed, size_bytes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		badID, ts, "laptop", testSession, nil, "claude-code", "prompt", "claude", "", nil,
+		[]byte("not json"), 0, 100); err != nil {
+		t.Fatalf("insert corrupt row: %v", err)
+	}
+	good := testEvent(time.Now().Add(time.Millisecond), event.KindPrompt, testSession, map[string]any{"prompt": "good"})
+	storeEvents(t, ob, []event.Event{good})
+
+	observed := make(chan [2]int64, 1)
+	ob.onCorruptReject = func() {
+		from, to := ob.inflightRange()
+		observed <- [2]int64{from, to}
+	}
+
+	fake := newFakeHTTPHub(t)
+	stop := startForwarder(t, ob, fake.hub(t), ForwarderConfig{
+		BatchSize:      10,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     2 * time.Millisecond,
+		Rand:           func() float64 { return 0 },
+		Log:            io.Discard,
+	})
+	waitFor(t, 10*time.Second, "the outbox to drain", func() bool {
+		n, err := ob.Count()
+		return err == nil && n == 0
+	})
+	stop()
+
+	select {
+	case got := <-observed:
+		if got[0] != 0 || got[1] != 0 {
+			t.Errorf("in-flight range after replacing a corrupt row = [%d, %d], want cleared", got[0], got[1])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwarder never replaced the corrupt row")
 	}
 }
 

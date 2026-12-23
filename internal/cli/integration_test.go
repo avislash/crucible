@@ -38,6 +38,21 @@ func TestMain(m *testing.M) {
 	}
 	testBinary = filepath.Join(dir, "crucible")
 
+	// Keep every test away from the real ~/.config/crucible. Tests that need
+	// their own config home call t.Setenv, which restores this value.
+	configHome, err := os.MkdirTemp("", "crucible-config")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create config folder: %v\n", err)
+		_ = os.RemoveAll(dir)
+		os.Exit(1)
+	}
+	if err := os.Setenv("XDG_CONFIG_HOME", configHome); err != nil {
+		fmt.Fprintf(os.Stderr, "set XDG_CONFIG_HOME: %v\n", err)
+		_ = os.RemoveAll(dir)
+		_ = os.RemoveAll(configHome)
+		os.Exit(1)
+	}
+
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "find module root: %v\n", err)
@@ -56,6 +71,7 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	_ = os.RemoveAll(dir)
+	_ = os.RemoveAll(configHome)
 	os.Exit(code)
 }
 

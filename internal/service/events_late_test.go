@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
@@ -84,19 +86,28 @@ func TestLateFrameStaleTimeFallsBackToNow(t *testing.T) {
 	startTestService(t, runtimeDir, func(cfg *Config) { cfg.Sink = sink })
 
 	old := time.Now().Add(-time.Hour)
+	before := time.Now()
 	sendLate(t, runtimeDir, hook.LateNote{
 		Time:  old.UTC().Format(time.RFC3339Nano),
 		Stage: hook.LateStageAncestry,
 	})
 
 	gap := sink.waitFor(t, 1)[0]
+	after := time.Now()
 	assertGap(t, gap, "late", 1)
 	if gap.Session != "" {
 		t.Errorf("gap session = %q, want empty for a note without a session", gap.Session)
 	}
 	from, ok := gap.Data["from"].(event.Timestamp)
-	if !ok || time.Since(from.Time) > 5*time.Second || from.Before(old.Add(time.Minute)) {
+	if !ok {
 		t.Errorf("gap from = %v, want the service clock, not the stale note time", gap.Data["from"])
+	} else {
+		if from.Before(old.Add(time.Minute)) {
+			t.Errorf("gap from = %v, want the service clock, not the stale note time", gap.Data["from"])
+		}
+		if from.Before(before.Add(-time.Second)) || from.After(after.Add(time.Second)) {
+			t.Errorf("gap from = %v, want a service clock time between %v and %v", from.Time, before, after)
+		}
 	}
 }
 
@@ -204,6 +215,51 @@ func TestLateFrameOversizeIsRefused(t *testing.T) {
 	}
 }
 
+// TestLateFrameOversizeRefusedFromHeader checks that a late note whose header
+// claims a large payload is refused as soon as the header is read. The old code
+// read up to the hook frame limit (16 MiB) before refusing it over 512 bytes.
+func TestLateFrameOversizeRefusedFromHeader(t *testing.T) {
+	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+	sink := &recordingSink{}
+	log := &recordingLog{}
+	startTestService(t, runtimeDir, func(cfg *Config) {
+		cfg.Sink = sink
+		cfg.Log = log
+		// Keep the request read timeout far longer than the test deadline: a
+		// service that tried to read the body would leave the connection open
+		// until this timeout instead of closing it.
+		cfg.RequestReadTimeout = time.Hour
+	})
+
+	conn := dialEvents(t, runtimeDir)
+	header := make([]byte, 5)
+	header[0] = hook.FrameLate
+	binary.BigEndian.PutUint32(header[1:], 8<<20)
+	if _, err := conn.Write(header); err != nil {
+		t.Fatalf("write late header: %v", err)
+	}
+	// Send no body. The cap must be applied from the header alone, so the
+	// service must close the connection rather than wait for the body or the
+	// request read timeout.
+	if err := conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	var buf [1]byte
+	if _, err := conn.Read(buf[:]); err == nil {
+		t.Fatal("service answered the late note instead of closing the connection")
+	} else {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatal("service waited for the late note body instead of refusing from the header")
+		}
+	}
+	waitForLog(t, log, "late note too large")
+
+	if events := sink.all(); len(events) != 0 {
+		t.Fatalf("oversize late note produced %d events", len(events))
+	}
+}
+
 func TestLateFrameMalformedIsRefused(t *testing.T) {
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
 	sink := &recordingSink{}
@@ -226,10 +282,15 @@ func TestLateFrameMalformedIsRefused(t *testing.T) {
 
 func waitForLog(t *testing.T, log *recordingLog, want string) {
 	t.Helper()
-	deadline := time.Now().Add(testTimeout)
+	waitForLogWithin(t, log, want, testTimeout)
+}
+
+func waitForLogWithin(t *testing.T, log *recordingLog, want string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for !strings.Contains(log.String(), want) {
 		if time.Now().After(deadline) {
-			t.Fatalf("log does not contain %q:\n%s", want, log.String())
+			t.Fatalf("log does not contain %q within %v:\n%s", want, timeout, log.String())
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -341,7 +402,7 @@ func TestShutdownWithFreeRoomQueuesAndAcks(t *testing.T) {
 			t.Fatalf("iteration %d: queued frames = %d, want 1", i, got)
 		}
 		var ack [1]byte
-		if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		if err := client.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
 			t.Fatalf("iteration %d: set read deadline: %v", i, err)
 		}
 		if _, err := io.ReadFull(client, ack[:]); err != nil {

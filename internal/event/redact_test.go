@@ -418,6 +418,37 @@ func TestRedactStringAnthropicTypeSegment(t *testing.T) {
 	}
 }
 
+func TestRedactStringAnthropicFutureTypeShapes(t *testing.T) {
+	// A future type prefix with one or three digits must be recognised even
+	// when the key directly follows a token character, where the generic sk-
+	// rule cannot match.
+	for _, segment := range []string{"api3", "api100"} {
+		key := "sk-ant-" + segment + "-" + strings.Repeat("A", 40)
+		for _, prefix := range []string{"", "x", "7", "_", "-", "desk-"} {
+			input := prefix + key
+			want := prefix + "[redacted:anthropic]"
+			if got := RedactString(input); got != want {
+				t.Errorf("RedactString(%q) = %q, want %q", input, got, want)
+			}
+		}
+	}
+}
+
+func TestRedactStringAnthropicProsePaths(t *testing.T) {
+	// A short word after the type segment is prose, not a key body, so a path
+	// containing "sk-ant-" is left whole instead of being partly redacted.
+	for _, input := range []string{
+		"desk-ant-api03-notes",
+		"/home/user/desk-ant-api03-notes/main.go",
+		"task-ant-api3-notes",
+		"task-ant-api100-notes",
+	} {
+		if got := RedactString(input); got != input {
+			t.Errorf("RedactString(%q) = %q, want unchanged", input, got)
+		}
+	}
+}
+
 func TestRedactStringAnthropicGeneratedKeys(t *testing.T) {
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 	// #nosec G404 -- deterministic synthetic keys, not cryptography

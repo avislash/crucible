@@ -107,6 +107,10 @@ type Outbox struct {
 	// onPrune is a test hook called after stale reject attempts are pruned,
 	// with the number of entries remaining. Nil in production.
 	onPrune func(remaining int)
+	// onCorruptReject is a test hook called after the forwarder replaces a
+	// corrupt row with a gap, before it fetches the next batch. Nil in
+	// production.
+	onCorruptReject func()
 }
 
 // Record is one stored event and its delivery sequence. Err is set when the
@@ -117,7 +121,11 @@ type Record struct {
 	Err   error
 }
 
-// pendingGap is a merged record of events lost to write failures.
+// pendingGap is a merged record of events lost to write failures. count holds
+// the ordinary events lost to a write failure (the "write" reason); reasons
+// holds the losses reported by gap events that themselves failed to write, by
+// their original reason, so folding a gap standing for N losses does not turn
+// it into one unreasoned loss.
 type pendingGap struct {
 	count   int
 	from    time.Time
@@ -126,26 +134,71 @@ type pendingGap struct {
 	machine string
 	harness string
 	source  string
+	reasons map[string]int
+}
+
+func (g *pendingGap) empty() bool {
+	return g.count == 0 && len(g.reasons) == 0
 }
 
 func (g *pendingGap) add(e event.Event) {
+	if e.Kind == event.KindGap {
+		g.addGap(e)
+		return
+	}
 	ts := e.TS.Time
-	if g.count == 0 {
+	g.mergeRangeAndMeta(e, ts, ts)
+	g.count++
+}
+
+// addGap merges a gap event that failed to write. The gap itself is a report,
+// not another loss, so its dropped count goes into reasons under its original
+// reason rather than incrementing count.
+func (g *pendingGap) addGap(e event.Event) {
+	from := dataTimestamp(e.Data, "from", e.TS.Time)
+	to := dataTimestamp(e.Data, "to", e.TS.Time)
+	// Merge metadata while empty still means "no losses yet"; the reasons map
+	// is populated below.
+	g.mergeRangeAndMeta(e, from, to)
+
+	if g.reasons == nil {
+		g.reasons = make(map[string]int)
+	}
+	reason, _ := e.Data["reason"].(string)
+	if reason == "" {
+		reason = "unknown"
+	}
+	dropped := intFromData(e.Data["dropped"])
+	if dropped <= 0 {
+		dropped = 1
+	}
+	g.reasons[reason] += dropped
+	if folded, ok := e.Data["reasons"].(map[string]any); ok {
+		for key, value := range folded {
+			g.reasons[key] += intFromData(value)
+		}
+	}
+}
+
+func (g *pendingGap) mergeRangeAndMeta(e event.Event, from, to time.Time) {
+	if g.empty() {
 		g.session = e.Session
 		g.machine = e.Machine
 		g.harness = e.Harness
 		g.source = e.Source
-		g.from = ts
-		g.to = ts
-	} else {
-		if ts.Before(g.from) {
-			g.from = ts
-		}
-		if ts.After(g.to) {
-			g.to = ts
-		}
+		g.from = from
+		g.to = to
+		return
 	}
-	g.count++
+	if g.session != e.Session {
+		g.session = ""
+	}
+	if from.Before(g.from) {
+		g.from = from
+	}
+	if to.After(g.to) {
+		g.to = to
+	}
 }
 
 // droppedRow is the information a trim needs about one event it removes.
@@ -688,7 +741,7 @@ func (o *Outbox) Store(ctx context.Context, batch []event.Event) error {
 
 	// The gap inserted above covered the old pending gap.
 	o.pendingGap = pendingGap{}
-	if nextGap.count > 0 {
+	if !nextGap.empty() {
 		o.pendingGap = nextGap
 	}
 	o.storedBytes += inserted
@@ -828,10 +881,30 @@ func (o *Outbox) mergePreparedLocked(prepared []preparedEvent) {
 }
 
 func (o *Outbox) pendingGapEventLocked() (event.Event, bool) {
-	if o.pendingGap.count == 0 {
+	if o.pendingGap.empty() {
 		return event.Event{}, false
 	}
 	g := o.pendingGap
+	// Losses whose own reason was "write" fold into the primary count.
+	dropped := g.count + g.reasons["write"]
+	data := map[string]any{
+		"dropped": dropped,
+		"from":    event.NewTimestamp(g.from),
+		"to":      event.NewTimestamp(g.to),
+		"reason":  "write",
+	}
+	if len(g.reasons) > 0 {
+		reasons := make(map[string]any, len(g.reasons))
+		for key, n := range g.reasons {
+			if key == "write" {
+				continue
+			}
+			reasons[key] = n
+		}
+		if len(reasons) > 0 {
+			data["reasons"] = reasons
+		}
+	}
 	return event.Event{
 		V:       event.Version,
 		ID:      event.NewID(),
@@ -841,12 +914,7 @@ func (o *Outbox) pendingGapEventLocked() (event.Event, bool) {
 		Harness: fallback(g.harness),
 		Kind:    event.KindGap,
 		Source:  fallback(g.source),
-		Data: map[string]any{
-			"dropped": g.count,
-			"from":    event.NewTimestamp(g.from),
-			"to":      event.NewTimestamp(g.to),
-			"reason":  "write",
-		},
+		Data:    data,
 	}, true
 }
 
@@ -897,7 +965,7 @@ func (o *Outbox) RunAgeTimer(ctx context.Context, interval time.Duration) {
 }
 
 func (o *Outbox) flushPendingGapLocked(ctx context.Context) error {
-	if o.pendingGap.count == 0 {
+	if o.pendingGap.empty() {
 		return nil
 	}
 	gapEvent, ok := o.pendingGapEventLocked()
@@ -1131,6 +1199,12 @@ func (o *Outbox) enforceAgeLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Fold age gaps beyond the boundary too. A clock anomaly can leave one at a
+	// higher sequence while lower sequences age out, so a plain seq <= boundary
+	// fold would leave two age gaps until a later boundary reached it.
+	if err := o.foldAgeGapsBeyond(ctx, boundary, inflightFrom, fold); err != nil {
+		return err
+	}
 	if len(dropped) == 0 && len(fold.seqs) == 0 {
 		return nil
 	}
@@ -1330,52 +1404,94 @@ func (o *Outbox) foldGaps(ctx context.Context, reason, where string, args ...any
 			o.logBadRow(seq, err)
 			continue
 		}
-		gapReason, _ := ev.Data["reason"].(string)
-		if gapReason == "" {
-			gapReason = "unknown"
-		}
-		count := intFromData(ev.Data["dropped"])
-		if gapReason == reason {
-			fold.sameCount += count
-		} else {
-			fold.other[gapReason] += count
-		}
-		if folded, ok := ev.Data["reasons"].(map[string]any); ok {
-			for key, value := range folded {
-				n := intFromData(value)
-				if key == reason {
-					fold.sameCount += n
-				} else {
-					fold.other[key] += n
-				}
-			}
-		}
-		from := dataTimestamp(ev.Data, "from", ev.TS.Time)
-		to := dataTimestamp(ev.Data, "to", ev.TS.Time)
-		if !fold.first {
-			fold.first = true
-			fold.session = ev.Session
-			fold.machine = ev.Machine
-			fold.harness = ev.Harness
-			fold.source = ev.Source
-			fold.from = from
-			fold.to = to
-		} else {
-			if from.Before(fold.from) {
-				fold.from = from
-			}
-			if to.After(fold.to) {
-				fold.to = to
-			}
-		}
-		fold.seqs = append(fold.seqs, seq)
-		fold.ids = append(fold.ids, ev.ID)
-		fold.sizeBytes += sizeBytes
+		fold.add(seq, ev, sizeBytes, reason)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("outbox: read gaps: %w", err)
 	}
 	return fold, nil
+}
+
+// add merges one gap row into the fold. Losses carrying the trim's own reason
+// go into sameCount; every other reason, including reasons already folded into
+// the gap, goes into other.
+func (f *gapFold) add(seq int64, ev event.Event, sizeBytes int64, reason string) {
+	gapReason, _ := ev.Data["reason"].(string)
+	if gapReason == "" {
+		gapReason = "unknown"
+	}
+	count := intFromData(ev.Data["dropped"])
+	if gapReason == reason {
+		f.sameCount += count
+	} else {
+		f.other[gapReason] += count
+	}
+	if folded, ok := ev.Data["reasons"].(map[string]any); ok {
+		for key, value := range folded {
+			n := intFromData(value)
+			if key == reason {
+				f.sameCount += n
+			} else {
+				f.other[key] += n
+			}
+		}
+	}
+	from := dataTimestamp(ev.Data, "from", ev.TS.Time)
+	to := dataTimestamp(ev.Data, "to", ev.TS.Time)
+	if !f.first {
+		f.first = true
+		f.session = ev.Session
+		f.machine = ev.Machine
+		f.harness = ev.Harness
+		f.source = ev.Source
+		f.from = from
+		f.to = to
+	} else {
+		if from.Before(f.from) {
+			f.from = from
+		}
+		if to.After(f.to) {
+			f.to = to
+		}
+	}
+	f.seqs = append(f.seqs, seq)
+	f.ids = append(f.ids, ev.ID)
+	f.sizeBytes += sizeBytes
+}
+
+// foldAgeGapsBeyond merges age gaps that sit after the trim boundary into fold.
+// A clock anomaly (a hook time far in the past) can place an age gap at a high
+// sequence while lower sequences age out later, leaving the boundary below the
+// gap. Without this fold, a second age gap would sit beside the new one until a
+// future boundary reached it. In-flight rows are left alone.
+func (o *Outbox) foldAgeGapsBeyond(ctx context.Context, boundary, inflightFrom int64, fold *gapFold) error {
+	q := `SELECT ` + gapColumns + ` FROM events e LEFT JOIN payloads p ON p.event_seq = e.seq WHERE e.kind = 'gap' AND e.seq > ?`
+	args := []any{boundary}
+	if inflightFrom > 0 {
+		q += ` AND e.seq < ?`
+		args = append(args, inflightFrom)
+	}
+	q += ` ORDER BY e.seq ASC`
+	rows, err := o.db.QueryContext(ctx, q, args...) // #nosec G202 -- q is built from internal predicates, not user input
+	if err != nil {
+		return fmt.Errorf("outbox: list later gaps: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		seq, ev, sizeBytes, err := scanEvent(rows)
+		if err != nil {
+			o.logBadRow(seq, err)
+			continue
+		}
+		if reason, _ := ev.Data["reason"].(string); reason != "age" {
+			continue
+		}
+		fold.add(seq, ev, sizeBytes, "age")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("outbox: read later gaps: %w", err)
+	}
+	return nil
 }
 
 func intFromData(v any) int {
@@ -1395,15 +1511,20 @@ func intFromData(v any) int {
 }
 
 func dataTimestamp(data map[string]any, key string, fallback time.Time) time.Time {
-	s, ok := data[key].(string)
-	if !ok {
+	switch v := data[key].(type) {
+	case event.Timestamp:
+		return v.Time
+	case time.Time:
+		return v
+	case string:
+		parsed, err := time.Parse(tsLayout, v)
+		if err != nil {
+			return fallback
+		}
+		return parsed
+	default:
 		return fallback
 	}
-	parsed, err := time.Parse(tsLayout, s)
-	if err != nil {
-		return fallback
-	}
-	return parsed
 }
 
 // fallback keeps a gap event valid when the event it describes had an empty
@@ -1747,6 +1868,12 @@ func (o *Outbox) Reject(ctx context.Context, seq int64, ev event.Event, reason s
 	}
 	if err != nil {
 		return fmt.Errorf("outbox: read rejected event: %w", err)
+	}
+	if ev.ID != oldID {
+		// The row at seq is no longer the event the caller read: a trim may have
+		// replaced it with a gap at the same sequence. Leave it alone so the
+		// replacement keeps its own reason and count.
+		return nil
 	}
 
 	var gapID string

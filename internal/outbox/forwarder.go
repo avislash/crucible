@@ -198,6 +198,9 @@ func (o *Outbox) RunForwarder(ctx context.Context, hub Hub, cfg ForwarderConfig)
 			// sequence. Do not advance past it: the gap is delivered next.
 			err := o.Reject(ctx, records[0].Seq, records[0].Event, "corrupt")
 			o.clearInflight()
+			if o.onCorruptReject != nil {
+				o.onCorruptReject()
+			}
 			if err != nil {
 				logfLimited("%v", err)
 				if !sleep(ctx, jitter(backoff, random)) {

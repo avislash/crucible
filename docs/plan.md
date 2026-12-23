@@ -1,6 +1,6 @@
 # Crucible: build plan
 
-Status: draft for review · last updated 2026-11-25 (M0 done and released as `v0.0.0`; M1 done, pending release; releases start at `v0.0.0` and each milestone bumps the minor version, so M1 is `v0.1.0`)
+Status: last updated 2026-12-11. M0 released (`v0.0.0`); M1 and M2 committed on `dev`; M3 built and reviewed, owner's hands-on test pending (together with the M4 login API and terminal relay); the M4 web UI is built on the `ui` branch, not yet served by the hub.
 
 This is the plan for building crucible version 1. The design it implements
 is in [architecture.md](architecture.md) (how it works) and
@@ -33,7 +33,7 @@ Proposed; confirm during review.
 | WebSockets | `coder/websocket` | Small, context-aware, maintained |
 | Hub database | PostgreSQL, one container with separate databases for crucible and LiteLLM; Go driver `jackc/pgx` | Decided 2026-11-25. Several hub processes write concurrently (API, gateway), LiteLLM likely needs Postgres for virtual keys anyway, and it leaves room for heavier queries later. Costs about 100–300 MB RAM; backups use `pg_dump`. |
 | Client outbox | SQLite through `modernc.org/sqlite` (pure Go) | Embedded, no server; holds events only until the hub confirms them. Pure Go keeps cross-compiling easy. |
-| Payload storage | Content-addressed files on disk, encrypted (AES-256-GCM), key in the hub's config | Implements "store large blocks once" and "encryption at rest" (architecture.md 3.1, 3.3) |
+| Payload storage | Content-addressed payload blocks in Postgres, encrypted (AES-256-GCM), key in the hub's `secrets/payload.key`; the same key file (through a derived key) also encrypts hook event content | Implements "store large blocks once" and "encryption at rest" (architecture.md 3.1, 3.3) |
 | Hub custom services | The same `crucible` binary, run as `crucible server api` and `crucible server gw` inside containers | One codebase, one release, shared event format |
 | Off-the-shelf hub services | LiteLLM, Prometheus, OpenTelemetry Collector, SearXNG, MCP servers, in Docker Compose | As decided (architecture.md section 6) |
 | Web UI | TypeScript, React, Vite; `xterm.js` for terminals; SVG plus CSS animation for the map (as in the mockup) | Mainstream, matches the mockup's approach |
@@ -54,15 +54,15 @@ architecture.md section 6, "Future direction: Phoenix").
 | `internal/session/` | PTY hosting, attach, replay buffer, sizing |
 | `internal/service/` | The local background service (sessions, hook socket, OTLP receiver, forwarding) |
 | `internal/hook/` | `crucible hook`: reads hook input, forwards, fails open |
-| `internal/adapter/` | Harness adapters: `claude`, `hermes`, `generic` |
+| `internal/adapter/` | Harness adapters: `claude` today; `hermes`, `generic` later |
 | `internal/event/` | The event format (architecture.md section 5) and its validation |
 | `internal/server/api/` | `crucible-api`: event ingest, store, live stream, terminal relay, UI serving |
 | `internal/server/gw/` | `crucible-gw`: the Anthropic pass-through |
-| `internal/store/` | Hub store (Postgres) and encrypted payload blocks |
+| `internal/server/store/` | Hub store (Postgres), encrypted payload blocks and encrypted event content |
 | `internal/outbox/` | Client outbox (SQLite): batching, delivery, caps |
 | `internal/setup/` | `init`, `harness`, `config`, `doctor`, backup and restore |
 | `deploy/hub/` | Compose file and configs for the hub stack |
-| `web/` | The UI |
+| `web/` | The UI (on the `ui` branch until merged) |
 | `testdata/` | Sanitized captures and fixtures. Never real tokens or personal data. |
 | `docs/` | Design and plan |
 
@@ -89,10 +89,11 @@ Done when:
 Delivers: the local service (user-level systemd unit on Linux, launchd on
 macOS); `crucible run`, `crucible attach`, `crucible ls`; replay buffer;
 sizing; detaching with `Ctrl+]` (moved from "Not in version 1", owner's decision 2026-11-25);
-non-interactive pass-through; the interactive-only alias block
-(architecture.md section 2, "What hosting looks like", "Shell aliases"). (The alias block is
-library code only; crucible never installs aliases, owner decision
-2026-11-29.)
+non-interactive pass-through; the alias block
+(architecture.md section 2, "What hosting looks like", "Shell aliases"). (In M1 the alias block was
+library code only. Since the owner decision of 2026-12-15, `init client` and `harness add claude`
+offer to install it as a plain `alias claude='crucible run claude'`, with no interactive guard; it
+loads exactly where the user's own aliases load.)
 
 Depends on: M0.
 
@@ -115,8 +116,11 @@ Done when:
 - [x] Claude Code's Bash tool still sees no aliases (`alias` prints
       nothing), confirming the block doesn't leak. (The generated block,
       sourced from a temp file: no aliases non-interactively, the alias
-      interactively; the Bash tool's shell has none. Not installed in
-      `~/.bashrc`, by the owner's choice.)
+      interactively; the Bash tool's shell has none. At the time it was not
+      installed in `~/.bashrc`; the block is now plain, without the
+      interactive guard, and setup offers to install it (owner decision
+      2026-12-15), relying on the `~/.bashrc` guard as for the user's own
+      aliases.)
 - [x] `command claude` bypasses crucible. (Checked in an interactive bash
       with the alias set.)
 - [x] Killing the service doesn't kill running harnesses, or, if that
@@ -157,35 +161,40 @@ Client outbox design:
 Depends on: M1.
 
 Done when:
-- [ ] Every tool call in a Claude Code session appears as `tool.start` and
+- [x] Every tool call in a Claude Code session appears as `tool.start` and
       `tool.end` with input, output and duration.
-- [ ] A `claude -p` launched from a hosted session is reported as a child
+- [x] A `claude -p` launched from a hosted session is reported as a child
       of it.
-- [ ] With the service stopped, the hook exits 0 within 50 ms and Claude
+- [x] With the service stopped, the hook exits 0 within 50 ms and Claude
       Code is unaffected (fail open).
-- [ ] Hook overhead with the service running: under 10 ms median per
+- [x] Hook overhead with the service running: under 10 ms median per
       call, measured.
-- [ ] Load test: 200 simulated concurrent agent loops (parallel agents and
+- [x] Load test: 200 simulated concurrent agent loops (parallel agents and
       their subagents) at 500 events/s sustained for 10 minutes, with hook
       p99 under 25 ms (the hook's own give-up limit) and no lost events.
       Measured on the owner's laptop under normal use, as the median p99
       of 3 runs. p99 under 10 ms stays a goal, not a gate (owner's decision
       2026-11-30: the 10 ms p99 swung 9-21 ms with machine activity while
       the median stayed at 3 ms).
-- [ ] With the hub unreachable for an hour of that load, events are
+- [x] With the hub unreachable for an hour of that load, events are
       delivered in order once it returns; past the cap, a `gap` event is
       recorded and agents are unaffected.
-- [ ] `crucible harness add claude` then `remove claude` restores
+- [x] `crucible harness add claude` then `remove claude` restores
       `~/.claude/settings.json` exactly (byte-compare against the backup),
-      and neither touches any shell file.
+      and neither touches any shell file. (Since 2026-12-15 `harness add
+      claude` offers the bash alias block, which `remove claude` takes out
+      again; see architecture.md section 2, "Shell aliases".)
 
 ### M3. Hub core: event API and Anthropic pass-through
 
 Delivers: Postgres in the hub stack; `crucible server api` (ingest from clients, Postgres store,
 WebSocket live stream, pairing and machine tokens) and `crucible server gw`
-(byte-for-byte Anthropic pass-through with request classification, session
+(Anthropic pass-through that forwards request bodies and headers unchanged
+except `Accept-Encoding`, with request classification, session
 linking, usage parsing, tokens/s, `tool.intent`, deduplicated encrypted
-payloads, redaction); Compose file with just these two; the client forwards
+payloads, redaction); hook event content pseudonymized at ingest, encrypted
+at rest with a key derived from the payload key, purged after the retention
+window, with older plaintext rows converted at start; Compose file with just these two; the client forwards
 events to the hub; `crucible init server` and `crucible init client`
 (pairing and Claude Code only), re-runnable as setup.md describes.
 
@@ -204,10 +213,13 @@ Done when:
       contains an `Authorization` header value or an `sk-ant-` token.
 - [ ] The system prompt and tool list are stored once across many turns
       (storage grows by the conversation, not by the whole request).
-- [ ] Re-running `crucible init client` starts every question at the
-      last answer, skips finished steps, changes nothing when nothing is
-      changed (files byte-compared), and can add or remove a harness and
-      change a setting, each after a preview. `harness add/remove` and
+- [ ] Re-running `crucible init client` shows each saved setting (hub,
+      pairing, Claude Code, routing, alias, service) with its current value
+      in a checklist where you mark which to change (none by default); only
+      marked settings are asked again, starting at the current value. It changes nothing when
+      nothing is changed (files byte-compared), and can add or remove a
+      harness and change a setting, each after a preview (owner decision,
+      2026-12-15). `harness add/remove` and
       `init client` give the same result from the same answers.
 - [ ] If the hub is down, the client buffers events and Claude Code falls
       back to calling Anthropic directly.
@@ -345,14 +357,19 @@ Done when:
 ### M9. Resume and chat view
 
 Delivers: the past-sessions list from each harness's saved sessions,
-one-click resume on a new hosted session, and the chat view alongside the
-raw terminal.
+one-click resume on a new hosted session, starting a new session from the
+UI, and the chat view alongside the raw terminal.
 
 Depends on: M4 (and M7 for Hermes).
 
 Done when:
 - [ ] Past Claude Code sessions are listed per machine and resume in the
       UI and in a terminal.
+- [ ] A new session can be started from the UI on a chosen machine,
+      harness and folder. It runs on that machine with no window, opens in
+      the browser right away, and `crucible attach` brings it into a
+      terminal later. It needs a login and the machine's permission, like
+      terminal access (owner decision, 2026-12-15).
 - [ ] The chat view shows the conversation with collapsible tool calls,
       and its input box types into the live session.
 
@@ -365,7 +382,7 @@ binding; a configurable detach key (M1 hard-codes `Ctrl+]`; owner's request 2026
 server`; a **security review by Mythos 5.2 before the move**, covering the
 gateway (it sees the sign-in token), the terminal relay (it can type into
 shells), the local service and session sockets (any same-user process can use them;
-architecture.md section 2), pairing and machine tokens, payload encryption and redaction, and
+architecture.md section 2), pairing and machine tokens, payload and event content encryption, redaction and pseudonyms, and
 the NetBird access rules; then the move to the VPS.
 
 Depends on: everything above.
@@ -410,38 +427,38 @@ a test that fails without it.
 
 **Terminal sizing and scroll region (M1; from Mythos review #8 of F14 and
 F15):**
-- [ ] A taller view that resizes but stays taller loses its scroll region
+- [x] A taller view that resizes but stays taller loses its scroll region
       for good. Terminals drop the region on resize, and the holder
       doesn't re-send it. Probably the cause of the owner's remaining
       resize-and-snap ghost (not confirmed). Fix: re-send the region and
       the clear below on every resize of a view that is still taller.
-- [ ] Holder sequences can land inside one of the harness's sequences or
+- [x] Holder sequences can land inside one of the harness's sequences or
       characters. Example: tall view 40 rows, short view 20; output
       `ESC[38;5;`, the short view leaves, then `196mRED` prints as text.
       The same happens with a split UTF-8 character, and when a view
       becomes taller. Fix: scan every view's output all the time, and
       insert holder sequences only between the harness's sequences.
-- [ ] Harness sequences that drop or widen the region slip through:
+- [x] Harness sequences that drop or widen the region slip through:
       - `ESC c` (full reset) and `CSI ! p` (soft reset): re-send the region
         after them;
       - `CSI 1;24;5 r` with three parameters, and a CSI with a control
         character inside: rewrite these too;
       - `CSI 30;40 r` with 20 shared rows becomes invalid: clamp the top
         value as well.
-- [ ] The holder's `ESC 7`/`ESC 8` overwrite the terminal's single
+- [x] The holder's `ESC 7`/`ESC 8` overwrite the terminal's single
       saved-cursor slot. If the harness has its own save open at that
       moment, its restore goes to the wrong place.
-- [ ] No full redraw when the shared size grows in height only (the
+- [x] No full redraw when the shared size grows in height only (the
       smallest view gets taller). Nudge on any change of the shared size.
-- [ ] An attach can be dropped silently when the replay buffer is full and
+- [x] An attach can be dropped silently when the replay buffer is full and
       the view is very tall: the added scrollback newlines and rewrites
       push it over the pending limit. Cap the newlines and leave room.
-- [ ] macOS: the non-blocking PTY master is registered with kqueue, which
+- [x] macOS: the non-blocking PTY master is registered with kqueue, which
       creack/pty avoids on purpose (creack/pty#52 and #53, golang/go#22099).
       If kqueue accepts it but never fires, the session shows no output.
       Fix before macOS is used: keep the blocking master on darwin. That
       loses only the 2-second bound on exit there.
-- [ ] Tests:
+- [x] Tests:
       - ten plausible regressions pass the current tests, including a
         clear-below off by one row, the missing `ESC 8` after setting the
         region, a dropped re-apply after a nudge, and the EAGAIN retry
@@ -450,75 +467,75 @@ F15):**
       - session tests fail when `TMPDIR` is a long path (as on macOS),
         because socket paths get too long; they should use a short
         runtime folder and report the host's real error.
-- [ ] Check once in each terminal the owner uses (Windows Terminal in
+- [ ] (owner's manual check, list in the lead's tests folder) Check once in each terminal the owner uses (Windows Terminal in
       particular) that scrollback is kept under a scroll region, and that
       the region survives the alternate screen.
 
 **Client outbox (M2-T2; minor items left after Mythos review #14,
 2026-11-29). Added by the lead; the owner can promote any of them.**
 
-- [ ] Anthropic key redaction depends on today's `<letters><2 digits>`
+- [x] Anthropic key redaction depends on today's `<letters><2 digits>`
       type prefix (`api03`, `oat01`). A future shape (`api3`, `api100`)
       is missed when the key directly follows a letter, digit, `_` or
       `-`; at a token boundary the generic `sk-` rule still catches it.
       A path like "desk-ant-api03-notes" is partly redacted.
-- [ ] Gap counts overstate when a size trim lands during a send (accepted
+- [ ] (accepted as harmless, 2026-12-11) Gap counts overstate when a size trim lands during a send (accepted
       in the spec; counts never understate).
-- [ ] A second age gap can exist briefly after a clock anomaly (hook times
+- [x] A second age gap can exist briefly after a clock anomaly (hook times
       far in the past), until the boundary passes it.
-- [ ] `Reject` doesn't confirm the row at that sequence is still the same
+- [x] `Reject` doesn't confirm the row at that sequence is still the same
       event before replacing it; only the gap's reason label can be wrong.
-- [ ] No test fails if the forwarder leaves its in-flight range set after
+- [x] No test fails if the forwarder leaves its in-flight range set after
       replacing a corrupt row (it only delays one age trim).
 
 **Harness setup (M2-T3; minor items from Mythos review #15, 2026-11-29).
 Added by the lead; the owner can promote any of them.**
 
-- [ ] Old backups in `~/.config/crucible/backups/` are never pruned. Keep
+- [x] Old backups in `~/.config/crucible/backups/` are never pruned. Keep
       the ones a record points at, and prune the rest after a while.
-- [ ] If saving `harnesses.json` fails after the settings file was
+- [x] If saving `harnesses.json` fails after the settings file was
       written, the hooks are installed with no record (a second `add`
       repairs it). Say so clearly when it happens.
-- [ ] The preview header names a symlinked settings file, not the file it
+- [x] The preview header names a symlinked settings file, not the file it
       resolves to.
-- [ ] The diff preview prints file content to the terminal unsanitised
+- [x] The diff preview prints file content to the terminal unsanitised
       (escape sequences in a settings value would reach the terminal).
-- [ ] From Mythos review #16 (2026-11-30): binaries under `/dev/shm` or
+- [x] From Mythos review #16 (2026-11-30): binaries under `/dev/shm` or
       `/run/user/<uid>` are not refused as temporary.
-- [ ] With `TMPDIR` set to the home folder or `/`, every binary path is
+- [x] With `TMPDIR` set to the home folder or `/`, every binary path is
       refused as temporary.
-- [ ] A binary not named `crucible` (for example `crucible-linux-amd64`)
+- [x] A binary not named `crucible` (for example `crucible-linux-amd64`)
       makes every `add` report "installed" and write another backup, and
       its entries are only recognised through the state record.
-- [ ] A state folder the user made read-only (`chmod 500`) is silently
+- [x] A state folder the user made read-only (`chmod 500`) is silently
       set back to 0700.
-- [ ] From the owner's M2 test (2026-11-30): `remove` deletes a settings
+- [x] From the owner's M2 test (2026-11-30): `remove` deletes a settings
       file it created but leaves the empty `.claude/` folder it also
       created. Remove the folder too when crucible made it and it is empty.
 
 **M2 events (from the Mythos review of M2-T6..T9, 2026-12-05):**
-- [ ] The hook sends a late note on any dial or write error, not only at
+- [x] The hook sends a late note on any dial or write error, not only at
       its deadline, so with the service down every hook dials twice.
-- [ ] Runtime-folder lookup, its lstat and the peer check run outside the
+- [x] Runtime-folder lookup, its lstat and the peer check run outside the
       hook's deadline; a stalled filesystem could exceed 25/30 ms.
-- [ ] Late-note tests assert wall times under `-race`; may flake on a
+- [x] Late-note tests assert wall times under `-race`; may flake on a
       busy machine.
-- [ ] The service reads a late note up to 16 MiB before refusing it over
+- [x] The service reads a late note up to 16 MiB before refusing it over
       512 bytes; cap by frame type once the header is read.
-- [ ] A gap event that fails validation is dropped with only a log line.
-- [ ] Back-to-back batches over 1,000 events could still drop a healthy
+- [x] A gap event that fails validation is dropped with only a log line.
+- [x] Back-to-back batches over 1,000 events could still drop a healthy
       follower (suspected, not reproduced).
-- [ ] `events --follow` prints no "reconnected" line after a dial-error
+- [x] `events --follow` prints no "reconnected" line after a dial-error
       outage.
-- [ ] The text view shows gap events with no reason or count; show
+- [x] The text view shows gap events with no reason or count; show
       `reason ×dropped`.
-- [ ] Pre-existing: a failed outbox write folds a gap standing for N
+- [x] Pre-existing: a failed outbox write folds a gap standing for N
       losses into a `write` gap counting 1, and loses its reason.
-- [ ] Pre-existing: a panic inside the queue's enqueue would deadlock
+- [x] Pre-existing: a panic inside the queue's enqueue would deadlock
       with the recover handler (no current panic source).
-- [ ] Pre-existing: Ctrl+C can hang `events --follow` while stdout is
+- [x] Pre-existing: Ctrl+C can hang `events --follow` while stdout is
       blocked by a paused reader.
-- [ ] Tests: negative checks by sleeping (200 ms, 100 ms); no tests for
+- [x] Tests: negative checks by sleeping (200 ms, 100 ms); no tests for
       backoff doubling, the dial-error message, the late-note `dial` and
       `write` stages, the late-path deadline and grace check, the final
       flush storing shutdown gaps, and the truncated conversion and
@@ -545,3 +562,8 @@ Added by the lead; the owner can promote any of them.**
   adapter interface and model registry are ready for it.
 - Model-server adapters other than TensorFold.
 - Windows support.
+- An expanded topology view of the live map: every active session (not
+  only three), machines as groups, the hub with its gateway, MCP servers
+  and model servers, child sessions and delegation, with zoom and pan.
+  Planned towards the end; the compact map is enough for the MVP/PoC
+  (owner, 2026-12-15).

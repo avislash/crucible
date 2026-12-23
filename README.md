@@ -10,7 +10,9 @@ terminal sessions.
 - **the hub**: the server side (model gateway, MCP servers, telemetry
   and storage), installed with `crucible init server`.
 
-Status: design phase, no code yet.
+Status: in development. Hosted sessions, hooks and events, and the hub core (event store with encrypted event
+content, pairing, live stream, Anthropic pass-through with recording, encrypted payload store, setup commands) work today; see
+[docs/setup.md](docs/setup.md) "What works today" and [docs/plan.md](docs/plan.md) for the milestones.
 
 - [Architecture](docs/architecture.md)
 - [First-time setup](docs/setup.md)

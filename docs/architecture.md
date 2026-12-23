@@ -1,6 +1,15 @@
 # Crucible: architecture
 
-Status: draft · last updated 2026-11-25 (Spark model-server facts verified; build order points to plan.md)
+Status: draft · last updated 2026-12-20
+
+> **What exists today (2026-12-20).** Built and tested: hosted sessions (M1); hooks, the local event service
+> and outbox (M2); the hub core (M3: event store with encrypted event content, pairing and machine tokens, live
+> stream, the Anthropic pass-through with model-call recording, the encrypted payload store, `init server`, `init client` with the
+> local HTTPS-proxy relay and its constrained CA); client status reporting; and from M4 the login API and
+> the terminal relay. The web UI is built on the `ui` branch
+> (separate worktree) and is not yet served by the hub. Everything else in this document (Sparks and model
+> servers, LiteLLM, MCP, approvals, OTLP telemetry, Hermes, Phase B networking, resume) is the target design
+> for later milestones (plan.md).
 
 This document records the design for a personal AI control center. It
 covers what each piece does, where it runs, how data moves between them,
@@ -105,10 +114,11 @@ with services bound to localhost or the LAN interface (see
 Responsibilities:
 
 1. **Host harness sessions.** Start each harness on a pseudo-terminal
-   (PTY) and keep it alive after terminal windows close. crucible never
-   changes how a harness starts on the machine: a session is hosted only
-   when the user runs it through `crucible run` (directly, or through an
-   alias the user adds themselves; see "Shell aliases"). The local
+   (PTY) and keep it alive after terminal windows close. A session is
+   hosted only when the user runs it through `crucible run`: directly, or
+   through the `claude` alias that `init client` and `harness add` offer to
+   install and install only after the user says yes (see "Shell aliases").
+   The local
    terminal and the web UI can attach to the same session and both can
    type. With several views attached, the session takes the smallest of
    their sizes.
@@ -120,6 +130,10 @@ Responsibilities:
    sessions on disk, then resuming with the harness's own command (for
    example `claude --resume <id>`) on a new PTY.
 5. **Report local hardware** (or leave that to `node_exporter`).
+6. **Report client status** to the hub every 30 s and when its settings, CA
+   or token state changes: route mode, relay self-check, hub reachable,
+   recording flags, CA expiry and hosts, whether Remote Control is possible,
+   version and uptime. It sends no paths and no other hostnames.
 
 If the hub is unreachable, sessions keep running and local attach still
 works. Events wait in a local SQLite outbox until the hub confirms them;
@@ -135,7 +149,7 @@ GNOME Terminal, a tmux pane, …):
 ~/code/project $ claude
 ```
 
-With an alias the user has added themselves, this runs `crucible run claude`, which:
+With crucible's alias installed, this runs `crucible run claude`, which:
 
 1. asks the local service to start `claude` on a new PTY it owns, in the
    current directory and with the current environment;
@@ -219,7 +233,13 @@ holders and names sessions. So:
   crash affects only its own session. The service starts holders in their
   own session (`setsid`); the systemd user unit uses `KillMode=process` and
   the launchd job `AbandonProcessGroup`, so stopping the service leaves
-  holders running.
+  holders running. On Linux with a reachable systemd user manager, each
+  holder also runs in its own transient scope,
+  `crucible-session-<id>.scope` (`systemd-run --user --scope`), so
+  `systemctl --user kill crucible.service` or an OOM kill of the service
+  can't reach hosted sessions. Without a user manager (or `systemd-run`),
+  holders fall back to the service's cgroup and the service logs one line
+  saying so.
 - **`crucible ls` and `crucible attach` work without the service**: they
   read the runtime folder directly.
 - **Runtime folder:** `$XDG_RUNTIME_DIR/crucible/` on Linux (or
@@ -287,9 +307,11 @@ holders and names sessions. So:
 - Every hosted harness gets `CRUCIBLE_SESSION_ID` in its environment
   ("Child sessions" below).
 - **What the harness inherits:** the environment, folder and umask come
-  from the terminal that ran `crucible run`. Resource limits, the cgroup and
-  the systemd or launchd context come from the service, so they can differ
-  from a harness started directly.
+  from the terminal that ran `crucible run`. Resource limits and the
+  systemd or launchd context come from the service, so they can differ
+  from a harness started directly. On Linux the holder's cgroup is its own
+  `crucible-session-<id>.scope` under the user manager (or the service's
+  cgroup in the fallback above).
 - **Logout (Linux):** holders live in the user's systemd manager. Unless
   lingering is enabled (`loginctl enable-linger`), logging out of the last
   session stops that manager and ends every hosted session.
@@ -303,8 +325,9 @@ holders and names sessions. So:
   M10).
 - M1 ships the systemd and launchd unit files as library code with tests;
   `crucible init client` installs them in its milestone. M1 also has
-  library code for an alias block. Setup doesn't use it, because crucible
-  never installs aliases (owner decision, 2026-11-29).
+  library code for an alias block; `init client` and `harness add claude`
+  now use it to offer the `claude` alias (owner decision, 2026-12-15; see
+  "Shell aliases").
 
 ### Child sessions (`claude -p` launched by a harness)
 
@@ -312,8 +335,10 @@ When a hosted harness runs another harness non-interactively, for example
 Claude Code's Bash tool running `claude -p`, the child is **not** a hosted
 session and doesn't need an alias:
 
-- An alias should be interactive-only (see "Shell aliases" below), so it
-  never reaches a harness's tool shell.
+- crucible's alias loads only where the user's own aliases load (see
+  "Shell aliases" below). Where a harness's tool shell doesn't load the
+  user's aliases, as with Claude Code under the standard Ubuntu
+  `~/.bashrc` guard, the alias never reaches it.
 - A non-interactive child's output is read by the parent as text. Putting
   it on a PTY could change its formatting and what the parent receives.
 
@@ -349,16 +374,32 @@ runtime installs its own handlers before handing over.
 
 ### Shell aliases
 
-**crucible never installs, edits or removes aliases** (owner decision,
-reaffirmed 2026-11-29). Neither setup nor `harness add` touches shell rc
-files. Each harness keeps working exactly as it does on the machine, and
-whether it runs through crucible is the user's choice: run
-`crucible run <harness>`, or add an alias yourself. The rest of this
-section is guidance for users who add an alias themselves.
+**`init client` and `harness add claude` offer a plain `claude` alias**
+(owner decision, 2026-12-15; this replaces the 2026-11-29 "never installs
+aliases" note, which was a misunderstanding). They ask first and show a
+preview; nothing is written without a yes. The block is:
 
-**Requirement:** crucible must not change what a harness's tool shell
-sees. If Claude Code's Bash tool picks up the user's aliases today, it
-keeps doing so; if it doesn't, crucible doesn't make it start.
+   ```bash
+   # >>> crucible >>>
+   alias claude='crucible run claude'
+   # <<< crucible <<<
+   ```
+
+It has no interactive guard. It goes to `~/.bash_aliases` when
+`~/.bashrc` sources that file, otherwise it is appended to `~/.bashrc`.
+Only the marked block is ever changed; every other line stays the user's.
+Removing it (answering no to "Keep Claude Code set up?" on an
+`init client` rerun, or `harness remove claude`) restores the file byte
+for byte when it hasn't changed since the install, removes only the marked block when it has, and deletes the file
+if crucible created it. Only bash is set up for now; for other shells
+setup says so and skips the alias. Without the alias, run
+`crucible run <harness>` directly.
+
+**Requirement (owner principle):** crucible never changes how a harness's
+tool shells load aliases. The alias loads exactly where the user's own
+aliases load and nowhere else. If Claude Code's Bash tool picks up the
+user's aliases today, it picks up this one too; if it doesn't, crucible
+doesn't make it start.
 
 **What Claude Code does today (documented):** the Bash tool starts a
 non-interactive shell, sources `~/.bashrc` (or `~/.zshrc`), and applies
@@ -374,34 +415,21 @@ before any alias lines or the `~/.bash_aliases` include. Alias expansion
 itself is on, and programs on `PATH` still resolve. On another machine,
 check by asking Claude Code to run `alias` with its Bash tool.
 
-**If you add an alias, make it interactive-only:**
-
-   ```bash
-   # >>> crucible >>>
-   if [[ $- == *i* ]]; then
-     alias claude='crucible run claude'
-     alias hermes='crucible run hermes'
-   fi
-   # <<< crucible <<<
-   ```
-
-   A harness's tool shell is non-interactive, so it never sees these
-   aliases, whether or not it captures aliases in general. Put the block
-   at the end of the rc file, below any such guard. Inside Claude Code,
-   `claude -p` keeps running the real binary exactly as before.
-
-The non-interactive pass-through in `crucible run` is a safety net if an
-alias does reach a non-interactive shell.
+So on a machine like this the alias never reaches Claude Code's Bash
+tool, and `claude -p` inside Claude Code keeps running the real binary
+exactly as before. Where a tool shell does load the user's aliases, it
+also gets crucible's, and the non-interactive pass-through in
+`crucible run` (above) runs the program directly.
 
 ### How a harness connects (the six channels)
 
 | # | Channel | Mechanism | Gives crucible |
 |---|---|---|---|
 | 1 | Terminal | The harness runs on a PTY owned by the service | Live screen and input. Works for any harness. |
-| 2 | Environment at launch | `CRUCIBLE_SESSION_ID`, gateway base URL, a session header, OTLP endpoint | Routing and attribution with no harness changes. Child processes inherit the session ID. |
+| 2 | Environment at launch | `CRUCIBLE_SESSION_ID` today; OTLP endpoint later. Model routing is set in Claude Code's settings by `init client` (the local relay's `HTTPS_PROXY`, `NO_PROXY` and `NODE_EXTRA_CA_CERTS`), not in the launch environment | Attribution with no harness changes. Child processes inherit the session ID. |
 | 3 | Hooks | Claude Code settings call `crucible hook` on session, prompt, tool, subagent and stop events (section "How events are collected") | Every command and tool call with its inputs and outputs |
 | 4 | Telemetry | Claude Code's OpenTelemetry export → local OTLP receiver | Tokens, cost estimates, context size, session metrics |
-| 5 | Model calls | Harness → hub gateway directly, tagged with the session header | Request and response bodies, tokens/s, attribution |
+| 5 | Model calls | Harness → local relay (HTTPS proxy) → hub gateway, tagged with the session header | Request and response bodies, tokens/s, attribution |
 | 6 | Session files | Read the harness's saved sessions | Resume list, backfill for the chat view |
 
 Integration rules:
@@ -558,9 +586,9 @@ So:
   It reports "reconnected" and resets the backoff only once a connection
   has stayed open for 1 s, so a service that accepts and closes at once
   cannot make it spin. Events from while it was down are not replayed;
-  read them with `crucible events`. The service holds up to 1,000 frames
-  (two publish batches) and 16 MiB for each follower; a follower that
-  falls further behind is dropped with a notice.
+  read them with `crucible events`. The service holds up to 16 MiB of queued
+  events for each follower; a follower that falls further behind is
+  dropped with a notice.
 - **`crucible harness add claude` / `remove claude` / `list`** (the first
   version of the per-harness commands in setup.md) edit Claude Code's user
   settings (`~/.claude/settings.json`, or the file given with `--file`),
@@ -568,7 +596,14 @@ So:
   The saved answers and backups go in `~/.config/crucible/`, the same
   record that a re-run of `crucible init client` reads (setup.md). Remove
   takes out only crucible's entries. If the file wasn't changed in
-  between, it comes back byte for byte. Shell files are never touched.
+  between, it comes back byte for byte. For `claude` on bash, `add` also
+  offers crucible's alias block and `remove` takes it out again ("Shell
+  aliases" in section 2); no other shell file lines are touched.
+  When model routing is on, `harness add claude` also sets `env.HTTPS_PROXY`,
+  `env.NO_PROXY` and `env.NODE_EXTRA_CA_CERTS` in Claude Code's user settings
+  (section 3.1, "The local relay"), replacing an old crucible base URL when
+  migrating, but only after the relay check passes; `remove` takes out only
+  crucible's own entries.
 
 ### Adapters
 
@@ -604,6 +639,12 @@ another. An adapter declares:
   jobs appear as child cores tethered to their parent.
 - **Click any node** to filter the inspector (inputs and outputs), the
   feed and the hardware panel to that node.
+- **Client chip:** shows this browser's machine (automatic with one
+  machine, otherwise a picker) and the relay mode as text, coloured for
+  health relative to the user's own setup: green "via hub"; blue "not
+  routed" (routing deliberately off); amber "direct, hub down"; red "relay
+  failing"; grey "not seen" (no report for 2 minutes, which includes a dead
+  service). Its tooltip shows the details.
 
 ## 3. The crucible hub
 
@@ -611,23 +652,39 @@ Everything runs as one Docker Compose stack.
 
 | Component | Choice | Purpose |
 |---|---|---|
-| Anthropic pass-through | Custom, small (`crucible-gw`) | Forwards Claude Code traffic to `api.anthropic.com` unchanged, including the user's own auth header. Copies the response stream to record usage and tokens/s. Strips auth headers from anything stored. |
+| Anthropic pass-through | Custom, small (`crucible-gw`) | Forwards Claude Code traffic to `api.anthropic.com` with request bodies and headers unchanged (only `Accept-Encoding` is set to `gzip, identity` so replies can be recorded), including the user's own auth header. Copies the response stream to record usage and tokens/s. Strips auth headers from anything stored. |
 | OpenAI-format gateway | LiteLLM proxy | The long-term compatibility layer between harnesses and models: routes Hermes and `claude-spark` traffic to the model servers on the Sparks (and any future model or provider). Virtual keys per agent and machine. Also exposes an Anthropic-format endpoint for `claude-spark`. |
 | MCP gateway | To decide (LiteLLM's MCP gateway or a dedicated one) | One entry point that logs every MCP call and can hold write actions for approval |
 | MCP servers | GitHub, SearXNG + search, fetch, Playwright (optional) | Tools for agents that need the web and GitHub. stdio-only servers are wrapped to serve HTTP. |
 | Telemetry | OpenTelemetry Collector | Receives OTLP from crucible services and fans it out |
 | Metrics | Prometheus | Scrapes the Sparks' exporters, and model-server metrics where an engine has them (TensorFold serves `/metrics`, section 3.2; per-request tokens/s comes from the gateway). Receives pushed metrics from laptops. |
-| Traces and payloads | crucible's own Postgres store (gateway, hooks, encrypted payload blocks) | Inputs and outputs per call, grouped by session, shown in crucible's inspector. Arize Phoenix is added after Phase B (section 6, "Future direction: Phoenix"). |
+| Traces and payloads | crucible's own Postgres store (gateway, hooks, encrypted payload blocks, encrypted event content) | Inputs and outputs per call, grouped by session, shown in crucible's inspector. Arize Phoenix is added after Phase B (section 6, "Future direction: Phoenix"). |
 | Event API and relay | Custom (`crucible-api`) | Merges events into one live stream (WebSocket) for the UI, and relays terminal streams |
 | Database | PostgreSQL | crucible's events, calls and metadata, and LiteLLM's keys and spend, in separate databases in one container |
 | UI | crucible web app, served by `crucible-api` | Open from any device on NetBird |
 
+**Client status.** Each client service POSTs its status to
+`/v1/client/status` with its machine token every 30 s and when its settings,
+CA or token state changes: route mode, relay self-check, hub reachable,
+recording flags, CA expiry and hosts, whether Remote Control is possible,
+version and uptime. It sends no paths and no other hostnames. The hub takes
+the machine identity from the token; internal machines get 403. Reports are
+capped at 2 KiB (413), must match a strict schema (400), and are limited to
+one per 10 s per token (429 with `Retry-After`); success is 204. The hub
+stores the latest report per machine with its own receive time and exposes
+it only in `GET /v1/admin/machines` as `client_status` and
+`client_status_received_at`, which the UI's Client chip reads.
+
 ### 3.1 Claude Code through the gateway (confirmed)
 
-Claude Code is signed in with a Claude subscription, not an API key. It is
-pointed at the hub's `/anthropic` route with `ANTHROPIC_BASE_URL`, and the
-route forwards requests byte-for-byte to `api.anthropic.com`, auth
-included.
+Claude Code is signed in with a Claude subscription, not an API key. It
+still talks to `api.anthropic.com`; the local HTTPS proxy relay intercepts
+its traffic and sends `POST /v1/messages` on to the hub's `/anthropic`
+pass-through (see "The local relay" below). The route forwards requests to
+`api.anthropic.com` with the body and headers unchanged, auth included. The
+one exception is `Accept-Encoding`, which the gateway sets to `gzip, identity`
+so it can decode the reply it records; the reply itself reaches Claude Code as
+upstream sent it.
 
 **Tested 2026-11-25** with `mitmweb --mode reverse:https://api.anthropic.com`
 and Claude Code 2.1.321: one-shot (`claude -p`) and interactive sessions
@@ -640,12 +697,21 @@ from telemetry and hooks.
 
 - **Endpoint:** `POST /v1/messages?beta=true`. The query string must be
   kept exactly.
+- **Connectivity check:** before its first request, Claude Code sends
+  `HEAD /api/hello` to `api.anthropic.com` (seen 2026-12-10). Under the proxy
+  route the relay sends it straight to Anthropic; a legacy base-URL client
+  reaching the hub's `/anthropic` pass-through has it forwarded like any
+  other path.
 - **Auth:** `Authorization: Bearer sk-ant-oat01-…`, an OAuth token for the
   subscription sign-in. Forwarded untouched and never stored (see 3.3).
 - **Identity headers:** `X-Claude-Code-Session-Id` (the session ID),
   `User-Agent: claude-cli/<version> (external, cli)`, and `X-Stainless-*`
   SDK details, including the retry count.
 - **`anthropic-beta`:** a long, version-dependent list of feature flags.
+  A `context-1m` flag here, or a model name ending in `[1m]`, opts into the
+  1M-token window; the gateway records `context_window` from it (section 5).
+  On responses, `context_window` comes from `context_tokens` too: above 200,000
+  it reports 1,000,000, and above 1,000,000 it is omitted.
 - **Body fields that change between versions:** `context_management`,
   `safeguards`, `output_config`, `cache_control`, `thinking`, and a billing
   line inside `system`. `metadata.user_id` is a JSON string holding
@@ -658,7 +724,9 @@ from telemetry and hooks.
 #### Rules for `crucible-gw`
 
 1. **Never rebuild requests.** Forward method, path, query, headers and body
-   unchanged, and stream the response back as it arrives. Read a copy on
+   unchanged (except `Accept-Encoding`, set to `gzip, identity` because the
+   side copy can only decode those; hop-by-hop headers are dropped as usual),
+   and stream the response back as it arrives. Read a copy on
    the side. Rebuilding would break on the next Claude Code update.
 2. **Classify each request** so the map shows real work, not housekeeping:
 
@@ -685,12 +753,16 @@ from telemetry and hooks.
    During generation, a live estimate uses the `estimated_tokens` hints on
    thinking deltas and the size of text and tool-input chunks, corrected at
    the end.
+   Today the gateway records only the final rate; the live estimate comes
+   later with the map (M5).
 6. **Output breakdown:** `usage.output_tokens_details.thinking_tokens`
    splits thinking from visible output. Thinking text itself is not sent.
 7. **Early tool pulses:** a `tool_use` block streams in before Claude Code
    runs the tool. Emit `tool.intent` as soon as the block starts, so the map
    can show a faint pulse that turns solid when the PreToolUse hook reports
    `tool.start`.
+   Today `tool.intent` carries the tool name, `tool_use_id` and block index,
+   not the tool's input.
 8. **Store large blocks once.** Each turn re-sends tens of KB of system
    prompt and tool definitions. Store each block by content hash and keep
    references per request.
@@ -698,6 +770,117 @@ from telemetry and hooks.
    writes), `service_tier`, `speed`, `inference_geo`, `stop_reason` and
    `safeguard_results` for cost estimates, cache hit rates and the
    inspector.
+   Today only whether `safeguard_results` was present is recorded, not its
+   content.
+10. **Make unrecorded calls visible.** A `POST /v1/messages` call the gateway
+    forwards without recording (because the machine token is missing,
+    invalid, revoked, internal, or the token lookup failed) emits one `gap`
+    event with reason `unrecorded` instead of disappearing. Its data is
+    metadata only: `cause` (`missing_token`, `invalid_token`, `revoked`,
+    `internal_token` or `lookup_error`), `count`, `request_bytes`, `model`
+    and `class` when the request body was readable, and `claude_session_id`
+    when the session header was present. The event uses the call's
+    `cc_<session>` when linked and the sessionless gap form otherwise, and
+    its `machine` is the authenticated machine when a revoked or internal
+    token identified one, otherwise `unknown`. Events are folded per
+    (cause, Claude session) with at most one per 60 s and a `count` for the
+    calls folded in; the gateway logs one line per minute with counts per
+    cause and never logs the token. `GET /anthropic/v1/crucible/recording`
+    answers the same question locally (`{"recording": true|false, "cause":
+    "...", "machine": "..."}`) with the machine token header, is limited to
+    10 requests per minute per remote address, and is never forwarded
+    upstream. The local relay forwards this path to the hub with the
+    machine token, and `doctor` and the client status reporter use it.
+
+#### The local relay (HTTPS proxy)
+
+Claude Code doesn't point at the hub directly. `crucible init client` (and
+`harness add claude`, `route claude on`) writes three keys into Claude Code's
+user settings env:
+
+- `HTTPS_PROXY=http://127.0.0.1:8803`;
+- `NO_PROXY=localhost,127.0.0.1,::1`;
+- `NODE_EXTRA_CA_CERTS=<absolute path to the crucible CA certificate>`
+  (`~/.config/crucible/ca/ca.crt`, or under `$XDG_CONFIG_HOME/crucible/ca`
+  when `XDG_CONFIG_HOME` is set).
+
+Claude Code still talks to `api.anthropic.com`, so Remote Control keeps
+working; any base URL other than `api.anthropic.com` disables Remote Control
+since Claude Code 2.1.196. The owner checked this with a manual experiment,
+twice. Routing on and off apply to new Claude Code sessions only; running
+sessions keep their environment.
+
+The local crucible service runs a CONNECT forward proxy on that same
+loopback-only, socket-activated port:
+
+- **Routing:** the relay decrypts only `api.anthropic.com:443`. On the
+  decrypted connection, `POST /v1/messages` goes to the hub's `/anthropic`
+  pass-through while the hub is healthy, and straight to
+  `https://api.anthropic.com` when it isn't (two failed health checks, 5 s
+  apart, switch to direct; two good ones switch back). A request whose
+  connection to the hub fails before any byte was sent goes direct; once
+  bytes reached the hub it is never sent again, so a model call can't run
+  twice. The relay forwards byte for byte; the hub's pass-through then
+  changes only `Accept-Encoding` (section 3.1). The sign-in token only ever
+  goes to Anthropic or the paired hub's pass-through. Every other request
+  on that connection (Remote Control, `count_tokens`, sign-in and so on) goes
+  straight to Anthropic, streamed unbuffered.
+- **Tunnels:** every other host and port is a blind byte tunnel, never
+  decrypted and never logged by hostname. A CONNECT back to the relay itself
+  (a loopback or unspecified address on the relay's port) gets 403, and
+  plain `http://` proxy requests get 405.
+- **Limits:** at most 512 concurrent connections (503 above that); blind
+  tunnels close after 10 minutes idle; the CONNECT dial timeout is 10 s (502
+  on failure).
+- **Stop and restart:** blind tunnels, upgraded connections and event
+  streams close after a 2 s grace period; only model calls in flight are
+  waited for, up to the drain limit. The counts are logged.
+- **CA:** the relay uses a per-machine CA in `~/.config/crucible/ca/`
+  (`$XDG_CONFIG_HOME/crucible/ca` when set): `ca.crt` and `ca.key` (0600,
+  created exclusively). It is ECDSA P-256, subject `crucible relay CA`, valid
+  for 2 years, with `MaxPathLen 0` and critical name constraints permitting
+  DNS `api.anthropic.com` (and its subdomains) and excluding IP ranges
+  `0.0.0.0/0` and `::/0`. The files are refused if they are symlinks, not
+  regular files or wider than their modes; `crucible doctor` also checks the
+  key's owner. An existing CA is never silently regenerated; renewal is
+  explicit: `route claude off --remove-ca`, then `route claude on`. The CA is
+  trusted only through `NODE_EXTRA_CA_CERTS` in Claude Code's settings env,
+  never system-wide. `scripts/relay-ca-check.sh` runs the real `claude` against
+  wrong-name and IP-address leaves from a temporary CA; it passed on Claude
+  Code 2.1.349.
+- **Migration and off:** the first `route claude on` replaces an old crucible
+  base URL (`http://127.0.0.1:<port>/anthropic`), and `route claude off`
+  restores the bytes from before crucible when the file hasn't changed since.
+  The old `/anthropic/...` base-URL path still works for sessions started
+  before the switch.
+- **Conflicts:** `route claude on` refuses, and explains, if
+  `NODE_EXTRA_CA_CERTS` or any proxy variable (`HTTPS_PROXY`, `HTTP_PROXY`,
+  `ALL_PROXY`, `NO_PROXY`, or their lowercase forms) is set by someone else
+  in Claude Code's user, managed or project settings, or if any proxy
+  variable is set in the shell environment. Shell proxy variables matter
+  because the relay dials direct and would bypass a corporate proxy.
+- **Why a relay:** a hub that goes down, even mid-session, doesn't break
+  Claude Code. The cost is that Claude Code depends on the local service, so:
+  1. On Linux the service is a systemd user unit with socket activation:
+     `crucible.socket` holds `127.0.0.1:8803`, so connections wait while the
+     service starts or restarts (`Restart=always`, no start limit). On macOS
+     a launchd agent with `KeepAlive` (no socket activation there). Other
+     platforms: no relay.
+  2. The relay only handles requests and depends on nothing else in the
+     service; a crash in one request affects only that request.
+  3. `init client` (and `harness add claude`, `route claude on`) turn routing
+     on only after the unit runs (on Linux an active `crucible.socket` is
+     enough, since the probe starts the service through it) and the CONNECT +
+     TLS probe through the relay, verified against the CA certificate Claude
+     Code will trust, succeeds; `crucible doctor` checks `unit`, `ca`,
+     `node ca`, `relay`, `proxy`, `route` (flagging an old base URL),
+     `proxy conflicts`, `remote control`, `note`, `hub path`, `pairing` and
+     `direct` (a revoked token says to run `crucible pair --force`).
+  4. **Escape hatch:** `crucible route claude off` removes crucible's three
+     proxy keys and Claude Code calls Anthropic directly again; it works even
+     when the service or its config is broken. `route claude on` turns it back
+     on. `route claude off --remove-ca` also removes the CA files; running
+     sessions must be restarted first.
 
 #### Sign-in lifetime
 
@@ -707,8 +890,8 @@ through the pass-through should use a long-lived token from
 `claude setup-token` rather than the interactive sign-in.
 
 **Rule:** the Claude sign-in token (interactive or `setup-token`) is only
-ever sent to Anthropic, directly or through the `/anthropic` pass-through.
-It is never
+ever sent to Anthropic, directly or through the local HTTPS proxy relay and
+the paired hub's `/anthropic` pass-through. It is never
 given to LiteLLM, a model server or any other route. `claude-spark` jobs
 talk to DeepSeek, so they don't use it (section 4.2).
 
@@ -784,17 +967,36 @@ per Spark and a 112 GiB free-memory guard, there is little room left.
   error reports. Known secret patterns (for example `sk-ant-…`, GitHub
   tokens) are masked in bodies. The email address, `account_uuid` and
   `device_id` are replaced with stable pseudonyms.
-- **Encryption at rest** for the trace store and payload blocks. Payloads
+- **Encryption at rest** for the trace store, payload blocks and event
+  content. Hook event content is redacted and pseudonymized at ingest and
+  stored encrypted with a key derived from the payload key file; rows from
+  before this are converted when the API starts. Payloads
   stay only on machines the owner controls, which favors a home hub over
   the VPS long-term.
-- **Retention:** full payloads for about 30 days, enforced by a scheduled
-  purge; metrics for longer.
+- **Retention:** full payloads and events for about 30 days, enforced by a
+  scheduled purge (events by the time the hub received them); metrics for
+  longer.
 - **Debug captures:** a token seen in a capture (screenshot, mitmproxy
   flow, log) must be treated as leaked: sign out and back in, and revoke
   the old sign-in.
 - **Terminal relay:** typing into a session runs commands on that
   machine. Require a login on the UI, NetBird-only access, and per-machine
   permission to attach.
+- **Local relay CA and proxy:** the CA is trusted only through
+  `NODE_EXTRA_CA_CERTS` in Claude Code's settings env, never system-wide. Its
+  critical name constraints permit only `api.anthropic.com` (and subdomains),
+  exclude every IP address (`0.0.0.0/0`, `::/0`) and set `MaxPathLen 0`, so a
+  leaf it signs cannot be used for another hostname or an IP address; every
+  other host and port is a blind tunnel. Every process Claude Code launches
+  inherits `NODE_EXTRA_CA_CERTS` and `HTTPS_PROXY` (accepted); `NO_PROXY` keeps
+  loopback direct. A non-Node script that calls `api.anthropic.com` directly
+  won't trust crucible's leaf certificate; give it the CA with `--cacert`,
+  `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE`, or run it with
+  `env -u HTTPS_PROXY`. Crucible's own HTTP clients avoid the proxy
+  environment (`Proxy: nil`). The relay sees `api.anthropic.com` traffic in
+  cleartext, including the sign-in token, but logs only method, path, route,
+  status and duration (never headers, query strings or bodies) and stores
+  nothing; only model calls sent through the gateway are recorded.
 
 ## 4. Data paths
 
@@ -876,18 +1078,24 @@ event, versioned:
 |---|---|---|
 | `session.start` / `session.end` | crucible | harness, cwd, model, parent link |
 | `prompt` | hook | user text (redacted), `origin` (`user`, `agent` or `system`), `from_agent_id` for an agent's report |
-| `tool.intent` | gateway (streamed `tool_use`) | tool, partial or final input; turns into `tool.start` when the hook fires |
-| `tool.start` / `tool.end` | hook, MCP gateway | tool, input, output, exit code, duration, error |
-| `subagent.start` / `subagent.end` | hook | agent ID and type, last message, the subagent's transcript path; `internal: true` for Claude Code's helper |
+| `tool.intent` | gateway (streamed `tool_use`) | tool name, `tool_use_id`, block index, `request_id` (no input today); the map turns it solid when the hook's `tool.start` arrives |
+| `tool.start` / `tool.end` | hook, MCP gateway | tool, input, output, duration, error (Claude Code's hooks carry no exit code) |
+| `subagent.start` / `subagent.end` | hook | agent ID and type; `subagent.end` also carries the last message and the subagent's transcript path (no last message for Claude Code's internal helper, which has `internal: true`) |
 | `turn.end` | hook | last assistant message |
-| `gap` | outbox, service queue | number of events dropped, time range, reason (`size`, `age`, `queue`, `limit`, `write`, `rejected`, `hub-rejected`, `corrupt`, `incomplete`, `late`, `shutdown`). `hub-rejected` is a stored event the hub refused after 5 tries. `incomplete` is a hook whose frame was cut off mid-send, usually by its own 25 ms deadline. `late` is a hook that gave up before sending and sent a late note. `rejected` is a hook report the service read but could not use (malformed, failed conversion or validation, an internal error, or a cut-off report it could not identify); hook types crucible deliberately ignores are not counted. `shutdown` is a hook report read whole while the service was stopping. A hook still leaves no trace when the service is unreachable; when the whole machine stalls past the 5 ms grace so the late note can't be sent either (seen once in load tests: 3 of 23 losses during a ~150 ms stall); when it can't read its stdin, its runtime folder fails the safety check, or the peer check fails; and when its frame reached the socket whole but the service stopped or crashed before accepting it. Other gap reasons are refused by event validation. When the outbox trims, gaps per reason are merged into one; each service flush otherwise stores its own gap row. `session` is the dropped events' session when they all share one, otherwise null (also null when unknown, e.g. a refused hook was never read) |
-| `model.request` / `model.response` | gateway | model, request class (`turn`/`title`/`quota`/`other`), tokens in/out/cache write/cache read/thinking, context size, TTFT, tokens/s, stop reason, body reference |
-| `approval.request` / `approval.decision` | hook, MCP gateway | action, rule, decision, decided by |
-| `context` | telemetry | tokens used, window size |
-| `metric` | Prometheus bridge | host, name, value |
+| `gap` | outbox, service queue, gateway | number of events dropped or calls not recorded, time range, reason (`size`, `age`, `queue`, `limit`, `write`, `rejected`, `hub-rejected`, `corrupt`, `incomplete`, `late`, `shutdown`, `unrecorded`). `unrecorded` is a forwarded gateway `/v1/messages` call not recorded because of the machine token; its data carries `cause` (`missing_token`, `invalid_token`, `revoked`, `internal_token`, `lookup_error`), `count`, `request_bytes`, and `model`, `class` and `claude_session_id` when available, with one event per (cause, Claude session) per 60 s. `hub-rejected` is a stored event the hub refused after 5 tries. `limit` is a hook report refused because the service's in-flight byte limit was full. `incomplete` is a hook whose frame was cut off mid-send, usually by its own 25 ms deadline. `late` is a hook that gave up before sending and sent a late note. `rejected` is a hook report the service read but could not use (malformed, failed conversion or validation, an internal error, or a cut-off report it could not identify); hook types crucible deliberately ignores are not counted. `shutdown` is a hook report read whole while the service was stopping. A hook still leaves no trace when the service is unreachable; when the whole machine stalls past the 5 ms grace so the late note can't be sent either (seen once in load tests: 3 of 23 losses during a ~150 ms stall); when it can't read its stdin, its runtime folder fails the safety check, or the peer check fails; and when its frame reached the socket whole but the service stopped or crashed before accepting it. Other gap reasons are refused by event validation. When the outbox trims, gaps per reason are merged into one; each service flush otherwise stores its own gap row. `session` is the dropped events' session when they all share one, otherwise null (also null when unknown, e.g. a refused hook was never read or an unlinked gateway call) |
+| `model.request` / `model.response` | gateway | `provider` (`anthropic`), model, `model_family` (`opus`/`sonnet`/`haiku`/`fable`/`mythos`, omitted when the name shows none), `context_window` (200000, or 1000000 when the model ends in `[1m]` or `anthropic-beta` has a `context-1m` flag; on responses, above 200,000 `context_tokens` it reports 1000000, and above 1,000,000 it is omitted; omitted for non-Claude models), request class (`turn`/`title`/`quota`/`other`), tokens in/out/cache write/cache read/thinking, context size, TTFT, tokens/s, stop reason, `request_id` (the key of the call's encrypted payload in the hub's store). An incomplete `model.response` carries `incomplete: true` and a `reason` (`upstream-error`, `client-cancelled`, `stream-ended`, `non-message-reply`, `encoding-not-decoded`, `parser-panic`, `queue-full`, `store-error`, `request-incomplete`); a 4xx/5xx reply is a complete event, though its stored call has no response block |
+| `approval.request` / `approval.decision` | hook, MCP gateway (M8; defined, not emitted yet) | action, rule, decision, decided by |
+| `context` | telemetry (later; defined, not emitted yet) | tokens used, window size |
+| `metric` | Prometheus bridge (M6; defined, not emitted yet) | host, name, value |
 
-Large payloads are stored by reference (`body_ref`) in the trace store, not
-inline.
+Model-call content is never inline in events: the gateway stores it redacted,
+pseudonymized and encrypted in the hub's payload store, keyed by `request_id`
+(section 3.1, rule 8). The stored call keeps the matching `incomplete_reason`
+code, and the gateway logs one line per incomplete call (request ID and
+reason only). Hook events do carry content (prompts, tool input and output);
+the hub redacts and pseudonymizes it at ingest and stores it encrypted (section
+3.3). Gateway events can have no session (`session` null,
+`data.unlinked: true`) when a request carries no Claude session ID.
 
 ## 6. Decisions
 
@@ -1027,9 +1235,9 @@ How it's added:
 - [ ] How long does loading DeepSeek take on the Sparks? (Matters for dynamic loading.)
 - [ ] Does NVIDIA's DCGM exporter support GB10? (Only matters if the richer DCGM metrics are wanted; the default is the light `nvidia-smi` exporter.)
 - [x] Parent and child linking: no custom headers needed; the child inherits `CRUCIBLE_SESSION_ID` and its hooks report the link, and the gateway uses `X-Claude-Code-Session-Id` (section 2, "Child sessions").
-- [x] Does Claude Code's Bash tool shell pick up user aliases? Documented: yes, from what sourcing the rc file non-interactively defines. On the owner's laptop: none, because of the `~/.bashrc` guard (verified 2026-11-25). Doesn't affect the design: crucible's aliases are interactive-only (section 2, "Shell aliases").
+- [x] Does Claude Code's Bash tool shell pick up user aliases? Documented: yes, from what sourcing the rc file non-interactively defines. On the owner's laptop: none, because of the `~/.bashrc` guard (verified 2026-11-25). Doesn't affect the design: crucible's alias loads exactly where the user's own aliases load, so a tool shell sees it only if it already sees the user's aliases (section 2, "Shell aliases").
 - [ ] Request classification heuristics (`turn`, `title`, `quota`) hold across Claude Code versions?
-- [ ] Which other paths does Claude Code call besides `/v1/messages`?
+- [ ] Which other paths does Claude Code call besides `/v1/messages`? So far `HEAD /api/hello` (2026-12-10); keep watching the gateway log.
 - [ ] How Hermes passes a session ID to the gateway, if at all (otherwise attribute by virtual key only)
 - [ ] Playwright in version 1, or later?
 - [ ] `claude-spark` (section 4.2): crucible's wrapper and the owner's existing `~/.local/bin/claude-spark` share a name. Keep the existing sandbox and snapshots? Pass `CRUCIBLE_SESSION_ID`, hooks and the service socket into the container so child linking works? (Its credential is settled: a LiteLLM virtual key, never the Claude sign-in token, section 3.1.)

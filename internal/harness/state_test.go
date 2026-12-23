@@ -82,6 +82,24 @@ func TestSaveStateModesWithUmaskZero(t *testing.T) {
 	}
 }
 
+// TestSaveStateLeavesReadOnlyStateDir checks that a state folder the user made
+// read-only is not silently set back to 0700. The save may fail, but the mode
+// must stay as the user left it.
+func TestSaveStateLeavesReadOnlyStateDir(t *testing.T) {
+	env := testEnv(t)
+	if err := os.MkdirAll(env.ConfigDir(), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(env.ConfigDir(), 0o500); err != nil { //nolint:gosec // The test deliberately makes the folder read-only.
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(env.ConfigDir(), 0o700) }) //nolint:gosec // Restore the folder so TempDir cleanup can remove it.
+
+	_ = SaveState(env, newState())
+
+	assertPerm(t, env.ConfigDir(), 0o500)
+}
+
 func TestLoadStateRejectsUnknownVersion(t *testing.T) {
 	env := testEnv(t)
 	if err := os.MkdirAll(env.ConfigDir(), 0o700); err != nil {

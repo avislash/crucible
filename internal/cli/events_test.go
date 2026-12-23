@@ -145,8 +145,18 @@ func TestEventSummary(t *testing.T) {
 			want: "All done.",
 		},
 		{
+			name: "gap reason and count",
+			ev:   testEvent(event.KindGap, "", map[string]any{"reason": "late", "dropped": float64(7)}),
+			want: "late ×7",
+		},
+		{
+			name: "gap without reason",
+			ev:   testEvent(event.KindGap, "", map[string]any{"dropped": 3}),
+			want: "unknown ×3",
+		},
+		{
 			name: "unknown kind",
-			ev:   testEvent(event.KindGap, "", nil),
+			ev:   testEvent(event.KindMetric, "", nil),
 			want: "",
 		},
 	}
@@ -156,6 +166,17 @@ func TestEventSummary(t *testing.T) {
 				t.Errorf("eventSummary = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFormatEventShowsGapReasonAndCount(t *testing.T) {
+	ev := testEvent(event.KindGap, "", map[string]any{"reason": "late", "dropped": float64(7)})
+	line := formatEvent(ev, 160)
+	if !strings.Contains(line, "gap") {
+		t.Errorf("line %q does not show the gap kind", line)
+	}
+	if !strings.Contains(line, "late ×7") {
+		t.Errorf("line %q does not show the reason and count", line)
 	}
 }
 
@@ -363,6 +384,24 @@ func TestTruncateLine(t *testing.T) {
 	}
 	if got := truncateLine("éx", 2); got != "éx" {
 		t.Errorf("truncateLine combining mark + x = %q, want e\\u0301x", got)
+	}
+}
+
+func TestNextFollowBackoffDoublesAndCaps(t *testing.T) {
+	cases := []struct {
+		in   time.Duration
+		want time.Duration
+	}{
+		{followInitialBackoff, 500 * time.Millisecond},
+		{500 * time.Millisecond, time.Second},
+		{time.Second, followMaxBackoff},
+		{followMaxBackoff, followMaxBackoff},
+		{followMaxBackoff + time.Second, followMaxBackoff},
+	}
+	for _, tc := range cases {
+		if got := nextFollowBackoff(tc.in); got != tc.want {
+			t.Errorf("nextFollowBackoff(%v) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }
 

@@ -1,10 +1,88 @@
 # First-time setup
 
-Status: draft design · last updated 2026-11-25
+Status: draft design · last updated 2026-12-20
 
-This describes what setting up crucible **will** look like. None of these
-commands exist yet; this document is the spec for them. For how the
-pieces fit together, see [architecture.md](architecture.md).
+This describes setting up crucible: first **what works today** (the hub core and one work machine, M3),
+then the full target design for later milestones. For how the pieces fit together, see
+[architecture.md](architecture.md).
+
+## What works today (2026-12-20)
+
+Phase A only, hub and client on the same laptop, Claude Code only.
+
+**1. Hub: `crucible init server`** (`--hub <folder>`, `--build <source dir>`, `--no-start`, `--yes`)
+checks the `--build` folder is a crucible checkout before asking anything, then asks for the hub folder (default `~/.crucible/hub`), the address clients use (default `localhost`), the
+address to publish on (default `127.0.0.1`; all-interface addresses are refused), how long to keep
+full inputs/outputs and events (30 days) and the UI admin login (password at least 12 characters). It writes `.env`, `init-server.json` and
+`secrets/payload.key` (private, 0600) and `compose.yaml`, builds the hub image with `--build`, starts
+Postgres, `crucible server api` (port 8800) and `crucible server gw` (port 8801), sets the admin login,
+creates the gateway's internal token, and waits until both are healthy. It never prints a secret.
+Back up `secrets/payload.key`: without it stored payloads and stored event content can't be read, and the
+API refuses event ingest and the live stream. Running it again changes nothing unless you change an
+answer. If a step fails after files were written, it says the hub is only partly set up; rerunning
+finishes it and keeps the answers, key and database password. `crucible server status` shows the hub's state.
+
+**2. This machine: `crucible init client`** (`--hub`, `--gw`, `--relay-port`, `--dry-run`, `--yes`)
+walks through 5 steps: the hub address; pairing (approve on the hub with
+`crucible server pair approve <code>`, from Compose
+`docker compose -f ~/.crucible/hub/compose.yaml exec api crucible server pair approve <code>`, or in the
+UI's Machines page; `pair` prints the code's expiry time); Claude Code (its hooks, and on bash an offer
+to install `alias claude='crucible run claude'`); routing Claude Code's model calls through the local
+HTTPS proxy relay (`127.0.0.1:8803`), turned on only after the CONNECT + TLS relay probe passes; and
+the crucible service as a
+systemd user unit (socket activated, restarts on failure). It writes `~/.config/crucible/client.json`
+and `answers.json`, the unit files, Claude Code's `settings.json` (hooks and, if routing is on, the
+env keys `HTTPS_PROXY`, `NO_PROXY` and `NODE_EXTRA_CA_CERTS`), and, if routing is on, the relay CA
+under `~/.config/crucible/ca/` (or `$XDG_CONFIG_HOME/crucible/ca/` when set), and, if you said yes, the
+alias block in `~/.bash_aliases` (when `~/.bashrc` sources it) or else
+`~/.bashrc`, each after a preview and with backups. The machine token goes to the system keychain, or
+to `~/.config/crucible/machine-token` (0600) where there is none. `crucible pair` / `crucible unpair`
+do the pairing step alone; `crucible pair --force` pairs again (for example after the hub revoked the
+token), changes only `hub`, `name` and `token_store` in `client.json`, and the running service picks up
+the new token without a restart.
+
+**Checking:** `crucible doctor` (client checks: `unit`, `ca` (files, modes, owner, pairing, exact
+constraints, `MaxPathLen` and expiry with a 30-day warning), `node ca` (`NODE_EXTRA_CA_CERTS` is an
+absolute, readable path), `relay`, `proxy` (CONNECT + TLS leaf chaining to the exact CA file Claude
+Code uses), `route` (with an old base URL flagged), `proxy conflicts`, `remote control`, `note`
+(running sessions keep their old route), `hub path`, `pairing`, `recording` (through the local relay
+asks whether this machine's model calls would be recorded, and reports the cause and fix when not;
+informational when routing is off), `direct`), `crucible events
+[--follow]`, `crucible server status` on the hub.
+
+**Escape hatch:** `crucible route claude off` removes the three proxy route keys from Claude Code's
+settings (restoring the bytes from before crucible when the file hasn't changed since), and new
+sessions talk to Anthropic directly again; it works even if the service is broken. `route claude on`
+turns routing back on and replaces an old crucible base URL. `route claude off --remove-ca` also
+removes the CA files; restart running sessions first.
+
+**Remote Control:** it works with routing on, through the proxy, because Claude Code still talks to
+`api.anthropic.com`. After `route claude on` or `off`, start a new Claude Code session; running
+sessions keep their old environment.
+
+**Scripts that call the Anthropic API from inside Claude Code:** Claude Code's tools inherit
+`HTTPS_PROXY`, so their HTTPS goes through the relay as blind tunnels; loopback stays direct because
+of `NO_PROXY`. A script that calls `api.anthropic.com` directly and isn't Node-based won't trust
+crucible's leaf certificate. Give it the CA with `--cacert <CA path>` (usually
+`~/.config/crucible/ca/ca.crt`), or set `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE` to it, or run it with
+`env -u HTTPS_PROXY` to go direct. Crucible's own HTTP clients avoid the proxy environment
+(`Proxy: nil`).
+
+**Terminal access from the browser** is off for each machine until you allow it:
+`crucible server machine allow-terminal <name>` on the hub, or the Machines page. A revoked machine can
+be deleted with `crucible server machine remove <id>`; its past events are kept.
+
+| Port | What | Bound to |
+|---|---|---|
+| 8800 | hub API (events, pairing, login, stream, terminal relay) | the published address (127.0.0.1) |
+| 8801 | hub Anthropic pass-through | the published address (127.0.0.1) |
+| 8803 | local HTTPS proxy relay on each client | 127.0.0.1 only |
+
+Not yet: the node role and the Sparks (M6), Hermes and other harnesses (M7), MCP and approvals (M8),
+resume (M9), `uninstall`, `config`, `doctor --fix` and server checks, Phase B. The rest of this document
+describes them as designed.
+
+## Target design
 
 There is one command-line tool, `crucible`, with a role per machine:
 
@@ -188,21 +266,21 @@ crucible init client
           (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, SubagentStop, Stop)
           Show diff? [y/N]   Apply? [Y/n]   ✓ backed up settings.json
        b. Telemetry → export OpenTelemetry to the local crucible service   ✓
-       c. Model traffic through the hub (subscription pass-through)
-          Testing one small request through the hub… ✓ works: usage recorded
-          Route Claude Code through the hub? [Y/n]
+       c. Model traffic through the local proxy relay (subscription pass-through)
+          Testing one small request through the relay… ✓ works: usage recorded
+          Route Claude Code through the local proxy? [Y/n]
           (If the test fails, this step is skipped and Claude Code calls Anthropic
            directly; the map still works from hooks + telemetry.)
        d. Delegation to the Sparks → install `claude-spark` and add one line to
           ~/.claude/CLAUDE.md so "delegate to the Spark" uses it? [Y/n]
+       e. Install the claude alias (alias claude='crucible run claude')
+          in ~/.bash_aliases? [Y/n]   (bash only; ~/.bashrc if it doesn't source ~/.bash_aliases)
 
   5/7  Hermes        (only if selected)
        Point Hermes's model endpoint at the hub (key: hermes@laptop)? [Y/n]   ✓
        Tool events: using Hermes's event output   (or: gateway-only, see docs)
 
   6/7  Service
-       (Shell files are never touched: harnesses start as they always have.
-        Run a hosted session with `crucible run claude`, or add your own alias.)
        Install the crucible service (starts at login, launchd/systemd)? [Y/n]
        Report this machine's hardware to the hub? [Y/n]
 
@@ -213,7 +291,7 @@ crucible init client
        ✓ telemetry received
        ✓ "laptop" is on the map
 
-  Done. Run `crucible run claude` for a hosted session; plain `claude` works as before.
+  Done. Run `claude` (with the alias) or `crucible run claude` for a hosted session.
   Watch it live at http://localhost:8800
 ```
 
@@ -221,8 +299,10 @@ What it changes, for reference:
 
 | File or setting | Change | Undo |
 |---|---|---|
-| `~/.claude/settings.json` | Hooks; telemetry env; `ANTHROPIC_BASE_URL` (if 4c accepted) | Restored from backup |
+| `~/.claude/settings.json` | Hooks; telemetry env; proxy route env `HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS` (if 4c accepted) | Restored from backup |
+| `~/.config/crucible/ca/` | Relay CA `ca.crt` and 0600 `ca.key` (if routing is on) | Removed with `crucible route claude off --remove-ca` |
 | `~/.claude/CLAUDE.md` | One delegation line (if 4d accepted) | Line removed |
+| `~/.bash_aliases` or `~/.bashrc` | crucible's marked `claude` alias block (if 4e accepted) | Block removed; file restored byte for byte if unchanged since |
 | Hermes config | Model base URL and key | Restored from backup |
 | Login items | crucible service (and `node_exporter`, if chosen) | Removed |
 | Keychain | Machine token | Deleted and revoked on the hub |
@@ -254,9 +334,11 @@ from your phone or elsewhere arrives with Phase B.
 - **The hub sleeps when the laptop sleeps.** Sessions keep running when
   it wakes, but the map has gaps, and Spark metrics aren't collected while
   it's closed.
-- **Harnesses fall back to direct calls** when the hub is down, through
-  the launcher's fallback check. You can keep working, just without the
-  map.
+- **Claude Code falls back to direct calls** when the hub is down, through
+  the local HTTPS proxy relay in the crucible service (architecture.md, "The
+  local relay"). You keep working, just without the map. If the local service
+  itself is broken, `crucible route claude off` removes the proxy route keys
+  so new Claude Code sessions go straight to Anthropic again until it's fixed.
 - **Laptop RAM:** the stack uses a few GB alongside your normal work.
 
 ---
@@ -301,7 +383,7 @@ scrapes them.
 
 ```console
 $ crucible config set server <vps-name>.<your-netbird-domain>
-  ✓ updated Claude Code base URL, Hermes endpoint, OTLP endpoint, claude-spark
+  ✓ updated hub address, Hermes endpoint, OTLP endpoint, claude-spark
   ✓ reconnected · "laptop" is on the map
 ```
 
@@ -316,7 +398,7 @@ Remote access now works from anything on NetBird, your phone included:
 ## Adding another machine later
 
 Install crucible, run `crucible init client`, and approve the pairing code
-in the UI. The hub and the Sparks don't change.
+on the hub (`crucible server pair approve <code>`) or in the UI's Machines page.
 
 ## Adding or removing a harness
 
@@ -326,22 +408,25 @@ in the UI. The hub and the Sparks don't change.
 any time to add a harness, change a setting or check what is set up:
 
 - **It remembers your answers.** Each choice is saved in
-  `~/.config/crucible/` (the machine token stays in the keychain). Next
-  time, every question starts at what you chose before, so pressing Enter
-  keeps it.
-- **Done steps aren't redone.** Pairing, the service and the hub address
-  show ✓ with their current value and are skipped. You can choose to
-  change one (for example, a new hub address), and only then does that
-  step run again.
-- **Harnesses:** the ones already set up show as ticked; new ones it finds
-  show as unticked. Ticking a new one runs its setup steps. Unticking one
-  that is set up removes it, the same as `crucible harness remove`, after
+  `~/.config/crucible/` (the machine token stays in the keychain). A rerun
+  keeps them and asks only whether to keep what is set up: "Keep Claude
+  Code set up?" and "Keep the crucible service installed?", each
+  defaulting to yes.
+- **Done steps aren't redone.** The hub address, pairing, routing and the
+  shell alias show ✓ with their current value and aren't asked again. The
+  alias question is asked once if you have never answered it (for example
+  after upgrading from a version without it). To change the hub, pass
+  `--hub` (or set `CRUCIBLE_HUB`); to change routing, use
+  `crucible route claude on/off`; to change the alias, pass `--alias` or
+  `--no-alias`. If the hub no longer accepts this
+  machine's token, the run says so and offers only to pair again
+  (`crucible pair --force`).
+- **Harnesses:** answering no to "Keep Claude Code set up?" removes it,
+  the same as `crucible harness remove`, including the shell alias, after
   showing exactly what will be undone and asking again.
-- **Per-harness settings** (such as routing model traffic through the hub)
-  start at your last answer. Changing one applies only that change.
 - **Nothing changes without a preview.** Before applying, it lists every
   change the run will make, including removals, with a final yes/no. A run
-  where you change nothing changes no files.
+  where nothing would change prints `✓ Nothing changed.` and stops.
 
 `crucible harness add/remove/list` run exactly the same steps for a single
 harness, using the same saved answers. So the two commands never disagree,
@@ -368,8 +453,10 @@ $ crucible harness add hermes
 | `crucible harness add --generic <name> --cmd "<command>"` | For a harness with no adapter: hosted sessions, the terminal in the UI, and model calls through the gateway if it accepts a base URL, but no detailed tool events |
 
 Each adapter keeps its changes separate: its own backups and its own
-gateway key. Removing one never affects another. No adapter touches shell
-rc files.
+gateway key. Removing one never affects another. The only shell file
+change is the `claude` alias block that `init client` and
+`harness add claude` offer on bash (section "What works today" above);
+`harness remove claude` takes it out again.
 
 ## One machine, several roles
 
@@ -431,8 +518,8 @@ It checks every role the machine has:
 
 | Role | Checks |
 |---|---|
-| client | Background service running; hub reachable; pairing valid; per harness: hooks installed, telemetry flowing, model traffic going through the gateway (or falling back); Claude sign-in close to expiring; supported harnesses installed but not set up (with the command: `crucible init client` or `crucible harness add <name>`) |
-| server | Every container up; both gateway routes answering; MCP servers responding; each Spark being scraped; disk space; retention purge running; payload encryption on |
+| client | Background service running; hub reachable; pairing valid; recording check through the local relay (informational when routing is off); per harness: hooks installed, telemetry flowing, model traffic going through the gateway (or falling back); Claude sign-in close to expiring; supported harnesses installed but not set up (with the command: `crucible init client` or `crucible harness add <name>`) |
+| server | Every container up; both gateway routes answering; MCP servers responding; each Spark being scraped; disk space; retention purge running; payload and event encryption on (both need the payload key) |
 | node | Exporters up and reachable from the hub; model server healthy and keyed; NCCL and RDMA on the ConnectX link; free-memory headroom; memory used by crucible's own components |
 | every machine | Nothing bound to a public address; in Phase B, NetBird rules match the design (for example, clients can't reach the Sparks directly) |
 

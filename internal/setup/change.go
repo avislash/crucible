@@ -7,10 +7,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// maxBackupsPerFile is the number of recent backups setup.Apply keeps for each
+// target file. Older backups are removed after a successful apply.
+const maxBackupsPerFile = 10
 
 // Change is a proposed edit to one file. Old is the content the preview was
 // based on and New is what Apply writes. A nil Old means the file did not
@@ -80,13 +85,21 @@ func (c Change) Diff() string {
 		ops = append(ops, diffOp{kind: opEqual, line: line})
 	}
 
+	// Name the file Apply will actually write. A symlinked settings file (for
+	// example one managed by a dotfile tool) resolves to its real target.
+	headerPath := c.Path
+	if resolved, err := resolveTarget(c.Path); err == nil {
+		headerPath = resolved
+	}
+	headerPath = sanitizeTerminal(headerPath)
+
 	var b strings.Builder
 	if c.Old == nil {
 		b.WriteString("--- /dev/null\n")
 	} else {
-		b.WriteString("--- " + c.Path + "\n")
+		b.WriteString("--- " + headerPath + "\n")
 	}
-	b.WriteString("+++ " + c.Path + "\n")
+	b.WriteString("+++ " + headerPath + "\n")
 	for _, hunk := range diffHunks(ops) {
 		writeHunk(&b, ops, hunk)
 	}
@@ -150,6 +163,9 @@ func Apply(c Change, backupDir string, now time.Time) (backupPath string, err er
 		if removeErr := os.Remove(target); removeErr != nil {
 			return backupPath, fmt.Errorf("setup: remove %s: %w", target, removeErr)
 		}
+		if pruneErr := pruneBackups(backupDir, filepath.Base(c.Path)); pruneErr != nil {
+			return backupPath, pruneErr
+		}
 		return backupPath, nil
 	}
 
@@ -172,7 +188,74 @@ func Apply(c Change, backupDir string, now time.Time) (backupPath string, err er
 	if err := writeAtomic(target, c.New, mode); err != nil {
 		return backupPath, err
 	}
+	if backupPath != "" {
+		if pruneErr := pruneBackups(backupDir, filepath.Base(c.Path)); pruneErr != nil {
+			return backupPath, pruneErr
+		}
+	}
 	return backupPath, nil
+}
+
+// pruneBackups keeps only the newest maxBackupsPerFile backups for base in dir,
+// deleting older ones. Backup names are base.<UTC timestamp>[-N].bak; other
+// files in the folder are left alone.
+func pruneBackups(dir, base string) error {
+	// .env backups belong to the hub setup (internal/hubsetup); leave them to
+	// its own retention rules.
+	if base == ".env" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("setup: read backup directory %s: %w", dir, err)
+	}
+	type backup struct {
+		path    string
+		stamp   time.Time
+		attempt int
+	}
+	prefix := base + "."
+	var backups []backup
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bak") {
+			continue
+		}
+		rest := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".bak")
+		attempt := 0
+		stampPart := rest
+		if dash := strings.LastIndex(rest, "-"); dash >= 0 {
+			parsedAttempt, convErr := strconv.Atoi(rest[dash+1:])
+			if convErr != nil {
+				continue
+			}
+			stampPart = rest[:dash]
+			attempt = parsedAttempt
+		}
+		stamp, parseErr := time.Parse("20060102T150405.000000000Z", stampPart)
+		if parseErr != nil {
+			continue
+		}
+		backups = append(backups, backup{path: filepath.Join(dir, name), stamp: stamp, attempt: attempt})
+	}
+	sort.Slice(backups, func(i, j int) bool {
+		if !backups[i].stamp.Equal(backups[j].stamp) {
+			return backups[i].stamp.After(backups[j].stamp)
+		}
+		return backups[i].attempt > backups[j].attempt
+	})
+	for i := maxBackupsPerFile; i < len(backups); i++ {
+		if removeErr := os.Remove(backups[i].path); removeErr != nil {
+			return fmt.Errorf("setup: remove old backup %s: %w", backups[i].path, removeErr)
+		}
+	}
+	return nil
 }
 
 // resolveTarget follows a symlink at path to the file it points to, so the
@@ -482,12 +565,33 @@ func writeHunk(b *strings.Builder, ops []diffOp, hunk diffHunk) {
 		case opInsert:
 			b.WriteByte('+')
 		}
-		b.WriteString(op.line.text)
+		b.WriteString(sanitizeTerminal(op.line.text))
 		b.WriteByte('\n')
 		if !op.line.terminated {
 			b.WriteString("\\ No newline at end of file\n")
 		}
 	}
+}
+
+// sanitizeTerminal makes control characters visible, so a settings value
+// containing terminal escape sequences cannot drive the user's terminal. Tabs
+// and carriage returns stay as they are, so CRLF files still diff normally;
+// every other C0/C1 control character is escaped.
+func sanitizeTerminal(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\t' || r == '\r':
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case r >= 0x80 && r <= 0x9f:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // hunkRange formats a unified-diff range. A zero count names the line before

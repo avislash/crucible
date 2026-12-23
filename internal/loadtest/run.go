@@ -422,31 +422,7 @@ func runRestartPass(ctx context.Context, opts Options, signal string, stderr io.
 	res := drv.result()
 	fs := stats.stats()
 	hs := hub.stats()
-	missingFollower := findMissingSeqs(res.markers, fs.Delivered)
-	// assessWindow needs the missing set, and assessLoss needs the number of
-	// markers missing during the window to judge the gaps expected in a restart.
-	found := findMissingMarkers(res.markers, hs.Delivered, hs.TrimFrom, hs.TrimTo)
-	window := assessWindow(windowInput{
-		signal:      signal,
-		windowStart: windowStart,
-		windowEnd:   windowEnd,
-		noLoss:      opts.NoLoss,
-		sent:        res.markers,
-		missing:     found.Missing,
-	})
-	loss := assessLoss(lossInput{
-		restart:         true,
-		missingDuring:   window.MissingDuring,
-		noLoss:          opts.NoLoss,
-		sent:            res.markers,
-		delivered:       hs.Delivered,
-		trimFrom:        hs.TrimFrom,
-		trimTo:          hs.TrimTo,
-		gaps:            hs.Gaps,
-		gapDropped:      hs.GapDropped,
-		followerMissing: int64(len(missingFollower)),
-		followerDropped: fs.Dropped,
-	})
+	window, loss, missingFollower := restartVerdicts(opts, signal, res, fs, hs, windowStart, windowEnd)
 	overDeadline, fast, late, incomplete := followerHookAccounting(missingFollower, hs.GapDropped)
 
 	raw := res.latencies
@@ -526,6 +502,40 @@ func runRestartPass(ctx context.Context, opts Options, signal string, stderr io.
 		latencies:  raw,
 		duplicates: hs.Duplicates,
 	}, nil
+}
+
+// restartVerdicts computes the window and loss verdicts for one restart pass
+// from the collected markers and stats. It is split out of runRestartPass so
+// the accounting wiring can be tested without starting a service or running a
+// load: in particular, the loss assessment must be given the markers missing
+// during the window, not the markers sent during it.
+func restartVerdicts(opts Options, signal string, res driverResult, fs followerStats, hs hubStats, windowStart, windowEnd time.Time) (windowVerdict, lossVerdict, []sentMarker) {
+	missingFollower := findMissingSeqs(res.markers, fs.Delivered)
+	// assessWindow needs the missing set, and assessLoss needs the number of
+	// markers missing during the window to judge the gaps expected in a restart.
+	found := findMissingMarkers(res.markers, hs.Delivered, hs.TrimFrom, hs.TrimTo)
+	window := assessWindow(windowInput{
+		signal:      signal,
+		windowStart: windowStart,
+		windowEnd:   windowEnd,
+		noLoss:      opts.NoLoss,
+		sent:        res.markers,
+		missing:     found.Missing,
+	})
+	loss := assessLoss(lossInput{
+		restart:         true,
+		missingDuring:   window.MissingDuring,
+		noLoss:          opts.NoLoss,
+		sent:            res.markers,
+		delivered:       hs.Delivered,
+		trimFrom:        hs.TrimFrom,
+		trimTo:          hs.TrimTo,
+		gaps:            hs.Gaps,
+		gapDropped:      hs.GapDropped,
+		followerMissing: int64(len(missingFollower)),
+		followerDropped: fs.Dropped,
+	})
+	return window, loss, missingFollower
 }
 
 func restartFailures(opts Options, res driverResult, fs followerStats, hs hubStats, loss lossVerdict, window windowVerdict, lat Latency, remaining int64) []string {

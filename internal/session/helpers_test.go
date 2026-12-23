@@ -16,7 +16,9 @@ import (
 	"time"
 )
 
-const testTimeout = 5 * time.Second
+// testTimeout is deliberately generous so condition waits survive a loaded
+// machine.
+const testTimeout = 30 * time.Second
 
 // syncBuffer is a goroutine-safe output sink that wakes waiters on every write.
 type syncBuffer struct {
@@ -49,14 +51,20 @@ func (b *syncBuffer) waitFor(t *testing.T, sub string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		if strings.Contains(b.String(), sub) {
+		// Check the buffer and capture the notify channel under one lock. If
+		// they were read under separate locks, a write between them would
+		// close the old channel and leave this waiter on the new, unclosed one
+		// until the timeout expires even though the data is already present.
+		b.mu.Lock()
+		out := b.buf.String()
+		if strings.Contains(out, sub) {
+			b.mu.Unlock()
 			return
 		}
-		b.mu.Lock()
 		ch := b.notify
 		b.mu.Unlock()
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %q; output so far:\n%s", sub, b.String())
+			t.Fatalf("timed out waiting for %q; output so far:\n%s", sub, out)
 		}
 		select {
 		case <-ch:
@@ -71,15 +79,18 @@ func (b *syncBuffer) waitForCount(t *testing.T, sub string, want int, timeout ti
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		if strings.Count(b.String(), sub) >= want {
+		b.mu.Lock()
+		out := b.buf.String()
+		got := strings.Count(out, sub)
+		if got >= want {
+			b.mu.Unlock()
 			return
 		}
-		b.mu.Lock()
 		ch := b.notify
 		b.mu.Unlock()
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %d occurrences of %q (got %d); output so far:\n%s",
-				want, sub, strings.Count(b.String(), sub), b.String())
+				want, sub, got, out)
 		}
 		select {
 		case <-ch:
@@ -94,16 +105,18 @@ func (b *syncBuffer) waitForLastSize(t *testing.T, cols, rows uint16, timeout ti
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		if size, ok := lastSize(b.String()); ok && size.Cols == cols && size.Rows == rows {
+		b.mu.Lock()
+		out := b.buf.String()
+		size, ok := lastSize(out)
+		if ok && size.Cols == cols && size.Rows == rows {
+			b.mu.Unlock()
 			return
 		}
-		b.mu.Lock()
 		ch := b.notify
 		b.mu.Unlock()
 		if time.Now().After(deadline) {
-			size, _ := lastSize(b.String())
 			t.Fatalf("timed out waiting for last SIZE %d %d; last was %d %d; output so far:\n%s",
-				cols, rows, size.Cols, size.Rows, b.String())
+				cols, rows, size.Cols, size.Rows, out)
 		}
 		select {
 		case <-ch:
@@ -260,18 +273,17 @@ type hostRun struct {
 	result *hostResult
 }
 
-// startHost starts Host in the background on a temporary runtime folder and
-// waits until the harness is running and its metadata has been published.
+// startHost starts Host in the background on a short runtime folder and waits
+// until the harness is running and its metadata has been published. The short
+// folder keeps the session socket under the Unix path limit even when TMPDIR is
+// long, as it is on macOS.
 func startHost(t *testing.T, spec Spec) *hostRun {
 	t.Helper()
-
-	// t.TempDir's subdirectories are 0777&^umask, so use a fresh child that
-	// Host will create with mode 0700.
-	return startHostIn(t, filepath.Join(t.TempDir(), "runtime"), spec)
+	return startHostIn(t, shortRuntimeDir(t), spec)
 }
 
-// startHostIn is startHost with a caller-chosen runtime folder, for tests whose
-// name would make the Unix socket path too long.
+// startHostIn is startHost with a caller-chosen runtime folder, for tests that
+// need a specific folder.
 func startHostIn(t *testing.T, runtimeDir string, spec Spec) *hostRun {
 	t.Helper()
 
@@ -291,8 +303,36 @@ func startHostIn(t *testing.T, runtimeDir string, spec Spec) *hostRun {
 		h.wait(t, 15*time.Second)
 	})
 
-	waitForPath(t, metaPath(runtimeDir, spec.ID))
+	waitForMetaOrHost(t, h, metaPath(runtimeDir, spec.ID))
 	return h
+}
+
+// waitForMetaOrHost waits for a holder's metadata, but reports the holder's
+// real error if it returned before publishing the metadata. Without this, a
+// test with an overlong socket path would only time out and hide the reason.
+func waitForMetaOrHost(t *testing.T, h *hostRun, path string) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		select {
+		case res := <-h.done:
+			h.mu.Lock()
+			h.result = &res
+			h.mu.Unlock()
+			if res.err != nil {
+				t.Fatalf("Host failed before publishing metadata: %v", res.err)
+			}
+			t.Fatalf("Host returned before publishing metadata (code %d)", res.code)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (h *hostRun) wait(t *testing.T, timeout time.Duration) hostResult {
@@ -484,7 +524,14 @@ func (h *holderProcess) wait(t *testing.T, timeout time.Duration) error {
 
 func waitForPath(t *testing.T, path string) {
 	t.Helper()
-	deadline := time.Now().Add(testTimeout)
+	waitForPathWithin(t, path, testTimeout)
+}
+
+// waitForPathWithin is waitForPath with an explicit timeout, for tests that
+// start a separate race-instrumented process and need more than testTimeout.
+func waitForPathWithin(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for {
 		if _, err := os.Stat(path); err == nil {
 			return

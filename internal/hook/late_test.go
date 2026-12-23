@@ -1,12 +1,15 @@
 package hook
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -142,15 +145,30 @@ func assertLateNote(t *testing.T, res lateRead, wantStage, wantSession string) {
 	}
 }
 
+// widenLateGrace gives a test room to observe a late note on a busy machine.
+// The grace check itself is tested separately with an injected clock.
+func widenLateGrace(t *testing.T) {
+	t.Helper()
+	original := lateGrace
+	lateGrace = 2 * time.Second
+	t.Cleanup(func() { lateGrace = original })
+}
+
 func TestMainSendsLateNoteOnSlowStdin(t *testing.T) {
+	widenLateGrace(t)
 	ln := lateTestSetup(t)
 	t.Setenv("CRUCIBLE_SESSION_ID", "0123456789abcdef")
 	setBlockingStdin(t)
 	results := readOneLateFrame(t, ln)
 
-	start := time.Now()
-	Main()
-	elapsed := time.Since(start)
+	// The blocking stdin would hang forever without the deadline. Waiting for
+	// Main to return is the condition that proves the deadline fired; no wall
+	// time is asserted, so a busy -race machine cannot flake.
+	done := make(chan struct{})
+	go func() {
+		Main()
+		close(done)
+	}()
 
 	select {
 	case res := <-results:
@@ -158,12 +176,15 @@ func TestMainSendsLateNoteOnSlowStdin(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("slow stdin produced no late note")
 	}
-	if elapsed > Deadline+LateGrace+15*time.Millisecond {
-		t.Errorf("slow-stdin hook took %v, want at most %v", elapsed, Deadline+LateGrace+15*time.Millisecond)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow-stdin hook did not return")
 	}
 }
 
 func TestMainSendsLateNoteOnSlowAncestry(t *testing.T) {
+	widenLateGrace(t)
 	ln := lateTestSetup(t)
 	t.Setenv("CRUCIBLE_SESSION_ID", "")
 	setFastStdin(t)
@@ -180,9 +201,11 @@ func TestMainSendsLateNoteOnSlowAncestry(t *testing.T) {
 	})
 	results := readOneLateFrame(t, ln)
 
-	start := time.Now()
-	Main()
-	elapsed := time.Since(start)
+	done := make(chan struct{})
+	go func() {
+		Main()
+		close(done)
+	}()
 
 	select {
 	case res := <-results:
@@ -190,8 +213,10 @@ func TestMainSendsLateNoteOnSlowAncestry(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("slow ancestry produced no late note")
 	}
-	if elapsed > Deadline+LateGrace+15*time.Millisecond {
-		t.Errorf("slow-ancestry hook took %v, want at most %v", elapsed, Deadline+LateGrace+15*time.Millisecond)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow-ancestry hook did not return")
 	}
 }
 
@@ -208,29 +233,31 @@ func TestMainDoesNotSendLateAfterFrameStarted(t *testing.T) {
 	}
 	t.Cleanup(func() { writeHookFrame = original })
 
-	accepted := make(chan struct{}, 4)
+	// Count dials rather than sleeping: the hook dials synchronously, so when
+	// Main returns the count is final. A late note would be a second dial.
+	var dials atomic.Int32
+	originalDial := dialEvents
+	dialEvents = func(ctx context.Context, path string) (net.Conn, error) {
+		dials.Add(1)
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", path)
+	}
+	t.Cleanup(func() { dialEvents = originalDial })
+
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			accepted <- struct{}{}
 			_ = conn.Close()
 		}
 	}()
 
 	Main()
 
-	select {
-	case <-accepted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("hook did not make its primary connection")
-	}
-	select {
-	case <-accepted:
-		t.Fatal("hook sent a late note after a frame had already started")
-	case <-time.After(100 * time.Millisecond):
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("hook dialed %d times after a frame had started, want 1", got)
 	}
 }
 
@@ -255,11 +282,322 @@ func TestMainDoesNotSendLateToInsecureFolder(t *testing.T) {
 	if err := os.Chmod(runtimeDir, 0o777); err != nil { // #nosec G302 -- deliberately insecure for the test
 		t.Fatalf("chmod: %v", err)
 	}
-	ln := listenEvents(t, runtimeDir)
+	listenEvents(t, runtimeDir)
 	setBlockingStdin(t)
 
+	var dials atomic.Int32
+	originalDial := dialEvents
+	dialEvents = func(ctx context.Context, path string) (net.Conn, error) {
+		dials.Add(1)
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", path)
+	}
+	t.Cleanup(func() { dialEvents = originalDial })
+
 	Main()
-	assertNoConnection(t, ln)
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("hook dialed %d times into an insecure folder, want 0", got)
+	}
+}
+
+// readLateFrameSkippingPrimary accepts connections until it reads one late
+// frame. A write that fails at the deadline leaves a primary connection that
+// wrote nothing, so its read ends with EOF and the helper moves on to the late
+// note.
+func readLateFrameSkippingPrimary(t *testing.T, ln net.Listener) <-chan lateRead {
+	t.Helper()
+	out := make(chan lateRead, 1)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				out <- lateRead{err: err}
+				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			op, payload, err := ReadFrame(conn, MaxHookPayload)
+			_ = conn.Close()
+			if err != nil {
+				// The primary connection wrote no frame; keep looking.
+				continue
+			}
+			if op != FrameLate {
+				out <- lateRead{err: fmt.Errorf("frame op = %d, want %d", op, FrameLate)}
+				return
+			}
+			out <- lateRead{payload: payload}
+			return
+		}
+	}()
+	return out
+}
+
+// TestMainDoesNotSendLateOnEarlyDialError checks that a service that is simply
+// down produces one dial, not the two the old code made (primary plus late).
+func TestMainDoesNotSendLateOnEarlyDialError(t *testing.T) {
+	lateTestSetup(t)
+	setFastStdin(t)
+
+	var dials atomic.Int32
+	original := dialEvents
+	dialEvents = func(context.Context, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("service is down")
+	}
+	t.Cleanup(func() { dialEvents = original })
+
+	Main()
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("hook dialed %d times with the service down, want 1", got)
+	}
+}
+
+// TestMainDoesNotSendLateOnEarlyWriteError checks that a write that fails
+// immediately (a closed socket) leaves no trace and does not dial again.
+func TestMainDoesNotSendLateOnEarlyWriteError(t *testing.T) {
+	ln := lateTestSetup(t)
+	setFastStdin(t)
+
+	original := writeHookFrame
+	writeHookFrame = func(io.Writer, Payload, []byte) (bool, error) {
+		return false, errors.New("broken pipe")
+	}
+	t.Cleanup(func() { writeHookFrame = original })
+
+	var dials atomic.Int32
+	originalDial := dialEvents
+	dialEvents = func(ctx context.Context, path string) (net.Conn, error) {
+		dials.Add(1)
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", path)
+	}
+	t.Cleanup(func() { dialEvents = originalDial })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	Main()
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("hook dialed %d times after an early write error, want 1", got)
+	}
+}
+
+// TestMainSendsLateNoteOnDialDeadline checks the late note's dial stage when the
+// primary dial runs out the deadline.
+func TestMainSendsLateNoteOnDialDeadline(t *testing.T) {
+	widenLateGrace(t)
+	ln := lateTestSetup(t)
+	setFastStdin(t)
+
+	var calls atomic.Int32
+	original := dialEvents
+	dialEvents = func(ctx context.Context, path string) (net.Conn, error) {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", path)
+	}
+	t.Cleanup(func() { dialEvents = original })
+
+	results := readOneLateFrame(t, ln)
+	done := make(chan struct{})
+	go func() {
+		Main()
+		close(done)
+	}()
+
+	select {
+	case res := <-results:
+		assertLateNote(t, res, LateStageDial, "")
+	case <-time.After(2 * time.Second):
+		t.Fatal("dial deadline produced no late note")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hook did not return after the dial deadline")
+	}
+}
+
+// TestMainSendsLateNoteOnWriteDeadline checks the late note's write stage when
+// the frame write fails at the hook's deadline without writing a byte.
+func TestMainSendsLateNoteOnWriteDeadline(t *testing.T) {
+	widenLateGrace(t)
+	ln := lateTestSetup(t)
+	setFastStdin(t)
+
+	original := writeHookFrame
+	writeHookFrame = func(io.Writer, Payload, []byte) (bool, error) {
+		return false, os.ErrDeadlineExceeded
+	}
+	t.Cleanup(func() { writeHookFrame = original })
+
+	results := readLateFrameSkippingPrimary(t, ln)
+	done := make(chan struct{})
+	go func() {
+		Main()
+		close(done)
+	}()
+
+	select {
+	case res := <-results:
+		assertLateNote(t, res, LateStageWrite, "")
+	case <-time.After(2 * time.Second):
+		t.Fatal("write deadline produced no late note")
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hook did not return after the write deadline")
+	}
+}
+
+// TestSendLateDoesNotDialAfterGrace checks the late path's grace check: once the
+// grace budget has passed, the hook must not open a connection.
+func TestSendLateDoesNotDialAfterGrace(t *testing.T) {
+	lateTestSetup(t)
+
+	originalGrace := lateGrace
+	lateGrace = time.Second
+	t.Cleanup(func() { lateGrace = originalGrace })
+
+	base := time.Now()
+	originalNow := now
+	now = func() time.Time { return base }
+	t.Cleanup(func() { now = originalNow })
+
+	var dials atomic.Int32
+	originalDial := dialEvents
+	dialEvents = func(context.Context, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("must not dial")
+	}
+	t.Cleanup(func() { dialEvents = originalDial })
+
+	start := base.Add(-(Deadline + lateGrace))
+	sendLate(start, LateStageDial)
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("sendLate dialed %d times after the grace budget, want 0", got)
+	}
+}
+
+// TestSendLateUsesGraceDeadline checks that the late path's dial and writes are
+// bounded by Deadline+LateGrace, without measuring wall time.
+func TestSendLateUsesGraceDeadline(t *testing.T) {
+	lateTestSetup(t)
+
+	originalGrace := lateGrace
+	lateGrace = time.Second
+	t.Cleanup(func() { lateGrace = originalGrace })
+
+	var got time.Time
+	var ok bool
+	original := dialEvents
+	dialEvents = func(ctx context.Context, _ string) (net.Conn, error) {
+		got, ok = ctx.Deadline()
+		return nil, errors.New("stop after recording the deadline")
+	}
+	t.Cleanup(func() { dialEvents = original })
+
+	start := time.Now()
+	sendLate(start, LateStageDial)
+	if !ok {
+		t.Fatal("sendLate did not set a dial deadline")
+	}
+	want := start.Add(Deadline + lateGrace)
+	if !got.Equal(want) {
+		t.Errorf("late dial deadline = %v, want %v", got, want)
+	}
+}
+
+// TestCheckRuntimeDirBeforeGivesUpAtDeadline checks that a stalled folder check
+// cannot hold the hook past its deadline.
+func TestCheckRuntimeDirBeforeGivesUpAtDeadline(t *testing.T) {
+	block := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(block) }) })
+
+	original := checkRuntimeDir
+	checkRuntimeDir = func(string) error {
+		<-block
+		return nil
+	}
+	t.Cleanup(func() { checkRuntimeDir = original })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- checkRuntimeDirBefore("/nonexistent", time.Now().Add(10*time.Millisecond))
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errHookDeadline) {
+			t.Errorf("checkRuntimeDirBefore error = %v, want errHookDeadline", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkRuntimeDirBefore waited for a stalled filesystem")
+	}
+}
+
+// TestCheckPeerBeforeGivesUpAtDeadline checks that a stalled peer check cannot
+// hold the hook past its deadline.
+func TestCheckPeerBeforeGivesUpAtDeadline(t *testing.T) {
+	base := t.TempDir()
+	path := base + "/peer.sock"
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var dialer net.Dialer
+	client, err := dialer.DialContext(context.Background(), "unix", path)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	uc, ok := server.(*net.UnixConn)
+	if !ok {
+		t.Fatalf("accepted conn is %T, want *net.UnixConn", server)
+	}
+
+	block := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(block) }) })
+
+	original := checkPeer
+	checkPeer = func(*net.UnixConn) error {
+		<-block
+		return nil
+	}
+	t.Cleanup(func() { checkPeer = original })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- checkPeerBefore(uc, time.Now().Add(10*time.Millisecond))
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errHookDeadline) {
+			t.Errorf("checkPeerBefore error = %v, want errHookDeadline", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkPeerBefore waited for a stalled peer check")
+	}
 }
 
 // TestMainDoesNotSendLateWithoutRuntimeDir checks that a missing runtime folder
@@ -271,11 +609,15 @@ func TestMainDoesNotSendLateWithoutRuntimeDir(t *testing.T) {
 	t.Setenv("CRUCIBLE_SESSION_ID", "")
 	setBlockingStdin(t)
 
-	start := time.Now()
-	Main()
-	elapsed := time.Since(start)
-
-	if elapsed > Deadline+LateGrace+15*time.Millisecond {
-		t.Errorf("missing-runtime-folder hook took %v, want at most %v", elapsed, Deadline+LateGrace+15*time.Millisecond)
+	// The blocking stdin proves the deadline fired; no wall time is asserted.
+	done := make(chan struct{})
+	go func() {
+		Main()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing-runtime-folder hook did not return")
 	}
 }

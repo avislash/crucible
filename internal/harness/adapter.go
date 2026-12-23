@@ -26,6 +26,10 @@ type AddOptions struct {
 	Previous *Target
 	// Answers records the choices the user made.
 	Answers Answers
+	// RemoveBaseURL removes a previously recorded route (the legacy base URL
+	// or the proxy key set) when no route answer is selected. It has no effect
+	// when there is no recorded route.
+	RemoveBaseURL bool
 	// Now is the time recorded with the new target. Zero means time.Now.
 	Now time.Time
 }

@@ -280,6 +280,18 @@ func ReadFrame(r io.Reader, maxPayload uint32) (byte, []byte, error) {
 // byte. A caller can use it to record a cut-off frame without treating a
 // connection that sent nothing as a loss.
 func ReadFrameChunked(r io.Reader, maxPayload uint32, limitThreshold int64, chunkSize int, reserve func(int64) error) (op byte, payload []byte, reserved int64, started bool, err error) {
+	return readFrameChunked(r, func(byte) uint32 { return maxPayload }, limitThreshold, chunkSize, reserve)
+}
+
+// ReadFrameChunkedByOp is like ReadFrameChunked, but chooses the payload limit
+// from the frame's operation byte once the header has been read. A frame type
+// with a small limit (a late note) is therefore refused before its body is
+// read, rather than after it has been buffered.
+func ReadFrameChunkedByOp(r io.Reader, maxPayload func(op byte) uint32, limitThreshold int64, chunkSize int, reserve func(int64) error) (op byte, payload []byte, reserved int64, started bool, err error) {
+	return readFrameChunked(r, maxPayload, limitThreshold, chunkSize, reserve)
+}
+
+func readFrameChunked(r io.Reader, maxPayload func(op byte) uint32, limitThreshold int64, chunkSize int, reserve func(int64) error) (op byte, payload []byte, reserved int64, started bool, err error) {
 	if chunkSize <= 0 {
 		chunkSize = 64 << 10
 	}
@@ -294,7 +306,7 @@ func ReadFrameChunked(r io.Reader, maxPayload uint32, limitThreshold int64, chun
 	}
 	op = header[0]
 	size := binary.BigEndian.Uint32(header[1:])
-	if size > maxPayload {
+	if limit := maxPayload(op); size > limit {
 		return op, nil, 0, true, fmt.Errorf("%w: %d bytes", ErrFrameTooLarge, size)
 	}
 	if int64(size) < limitThreshold {

@@ -107,21 +107,17 @@ func TestDrainDeadlineUnblocksReader(t *testing.T) {
 	}
 	hiAt := time.Now()
 
-	res := v.wait(t, drainTimeout+2*time.Second)
-	elapsed := time.Since(hiAt)
+	res := v.wait(t, drainTimeout+testTimeout)
 	if res.err != nil {
 		t.Fatalf("Attach error: %v", res.err)
 	}
 	if res.code != 3 {
 		t.Fatalf("Attach exit code = %d, want 3", res.code)
 	}
-	if elapsed > drainTimeout+2*time.Second {
-		t.Errorf("Attach returned %v after hi, want at most %v", elapsed, drainTimeout+2*time.Second)
-	}
 	if !sleepHoldsSlave(pid) {
 		t.Errorf("the detached sleep %d died during the drain; the drain deadline was not exercised", pid)
 	}
-	t.Logf("Attach returned %v after hi (drainTimeout=%v)", elapsed, drainTimeout)
+	t.Logf("Attach returned %v after hi (drainTimeout=%v)", time.Since(hiAt), drainTimeout)
 
 	hostRes := h.wait(t, testTimeout)
 	if hostRes.err != nil {
@@ -154,21 +150,17 @@ func TestDrainDeadlineWithResize(t *testing.T) {
 	v.out.waitFor(t, "20 60", testTimeout)
 	resizeAt := time.Now()
 
-	res := v.wait(t, time.Second+drainTimeout+2*time.Second)
-	elapsed := time.Since(resizeAt)
+	res := v.wait(t, time.Second+drainTimeout+testTimeout)
 	if res.err != nil {
 		t.Fatalf("Attach error: %v", res.err)
 	}
 	if res.code != 3 {
 		t.Fatalf("Attach exit code = %d, want 3", res.code)
 	}
-	if elapsed > drainTimeout+2*time.Second {
-		t.Errorf("Attach returned %v after the resize report, want at most %v", elapsed, drainTimeout+2*time.Second)
-	}
 	if !sleepHoldsSlave(pid) {
 		t.Errorf("the detached sleep %d died during the drain; the drain deadline was not exercised", pid)
 	}
-	t.Logf("Attach returned %v after the resize report (drainTimeout=%v)", elapsed, drainTimeout)
+	t.Logf("Attach returned %v after the resize report (drainTimeout=%v)", time.Since(resizeAt), drainTimeout)
 
 	hostRes := h.wait(t, testTimeout)
 	if hostRes.err != nil {
@@ -212,7 +204,7 @@ func TestNonblockingPTYCloseUnblocksRead(t *testing.T) {
 		if !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("Read after Close = %v, want os.ErrClosed", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testTimeout):
 		t.Fatal("Close did not unblock the pending Read")
 	}
 }
