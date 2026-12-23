@@ -1,0 +1,8 @@
+.heading {
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}

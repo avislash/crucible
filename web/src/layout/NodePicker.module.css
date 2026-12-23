@@ -1,0 +1,44 @@
+.picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.intro {
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.groupLabel {
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nodeChip {
+  gap: 6px;
+}
+
+.ring {
+  width: 9px;
+  height: 9px;
+  border: 2px solid;
+  border-radius: var(--radius-pill);
+  box-sizing: border-box;
+  flex: none;
+}

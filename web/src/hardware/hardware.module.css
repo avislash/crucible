@@ -1,0 +1,153 @@
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  box-sizing: border-box;
+  min-height: 0;
+}
+
+.empty {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.card {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.selected {
+  border: 2px solid var(--text);
+}
+
+.dim {
+  opacity: 0.45;
+}
+
+.topRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 8px;
+}
+
+.offline {
+  flex: none;
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.offlineMeta {
+  flex: none;
+  font-size: var(--fs-11);
+  color: var(--warn);
+}
+
+.name {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.description {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telemetry {
+  flex: none;
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+}
+
+.tempNormal {
+  color: var(--text-secondary);
+}
+
+.tempWarm {
+  color: var(--warn);
+}
+
+.tempHot {
+  color: var(--danger);
+}
+
+.tempMuted {
+  color: var(--text-muted);
+}
+
+.bars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.meterRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.meterLabel {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meterValue {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.meterValueMissing {
+  color: var(--text-muted);
+}
+
+.track {
+  display: block;
+  height: 6px;
+  overflow: hidden;
+  background: var(--border-subtle);
+  border-radius: var(--radius-meter);
+}
+
+.fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-meter);
+}

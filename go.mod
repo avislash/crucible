@@ -1,6 +1,7 @@
 module github.com/avislash/crucible
 
 go 1.27.4
+ignore ./web/node_modules
 
 require (
 	github.com/coder/websocket v1.8.16

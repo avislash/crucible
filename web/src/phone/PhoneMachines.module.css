@@ -1,0 +1,220 @@
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 16px 12px;
+  box-sizing: border-box;
+}
+
+.title {
+  margin: 0;
+  font-size: var(--fs-20);
+  font-weight: 700;
+}
+
+.headerNote {
+  margin-left: auto;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 16px 16px;
+  overflow: auto;
+  box-sizing: border-box;
+}
+
+.pairing {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.paired {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pairedHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.showRevoked {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.showRevoked[aria-pressed='true'] {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+
+.loadError {
+  padding: 10px 14px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-phone-card);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  font-size: var(--fs-13);
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+
+.warning {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 10px 14px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-phone-card);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: var(--fs-13);
+  box-sizing: border-box;
+}
+
+.warningDot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--warn);
+}
+
+.empty {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-phone-card);
+  background: var(--bg-raised);
+  box-sizing: border-box;
+}
+
+.topRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.name {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-15);
+  font-weight: 600;
+}
+
+.description {
+  flex: 1;
+  overflow: hidden;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telemetry {
+  flex: none;
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tempNormal {
+  color: var(--text-secondary);
+}
+
+.tempWarm {
+  color: var(--warn);
+}
+
+.tempHot {
+  color: var(--danger);
+}
+
+.tempMuted {
+  color: var(--text-muted);
+}
+
+.bars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.barLabel {
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.barValue {
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.track {
+  display: block;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-meter);
+  background: var(--border-subtle);
+}
+
+.fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-meter);
+}
+
+.note {
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.clientState {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-phone-card);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  box-sizing: border-box;
+}

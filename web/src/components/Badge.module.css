@@ -1,0 +1,43 @@
+.badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: var(--radius-badge);
+  font-family: var(--font-mono);
+  font-size: var(--fs-10);
+  font-weight: 600;
+}
+
+.llm {
+  background: var(--badge-llm-bg);
+  color: var(--badge-llm-fg);
+}
+
+.bash {
+  background: var(--badge-bash-bg);
+  color: var(--badge-bash-fg);
+}
+
+.mcp {
+  background: var(--badge-mcp-bg);
+  color: var(--badge-mcp-fg);
+}
+
+.edit {
+  background: var(--badge-edit-bg);
+  color: var(--badge-edit-fg);
+}
+
+.task {
+  background: var(--badge-task-bg);
+  color: var(--badge-task-fg);
+}
+
+.ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}

@@ -1,0 +1,330 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  min-height: 100vh;
+  box-sizing: border-box;
+  font-size: var(--fs-13);
+}
+
+.routeContent {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.routeContentDimmed {
+  opacity: 0.45;
+}
+
+.routeFallback {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 120px;
+  color: var(--text-muted);
+}
+
+.banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-panel);
+  font-size: var(--fs-13);
+  box-sizing: border-box;
+}
+
+.offlineBanner {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-fg);
+}
+
+.catchingBanner {
+  background: var(--bg-chip-alt);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.bannerText {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.spinner {
+  flex: none;
+  animation: spin 1.2s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.retryButton {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-card);
+  background: transparent;
+  color: var(--warn-fg);
+  font-family: var(--font-sans);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.lastKnown {
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.offlineNote {
+  margin: 0;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.hardwareSlot {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.mapSlot {
+  flex: 3 1 720px;
+  min-width: 0;
+}
+
+.inspectorSlot {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+
+.terminalsSlot {
+  /* The design minimum; zero basis so the slot's height comes from the
+     space the page gives it, never from the terminal's content. */
+  --terminals-min-height: 400px;
+
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  width: 100%;
+  min-height: var(--terminals-min-height);
+  overflow: hidden;
+}
+
+.compact {
+  --panel-header-padding: 6px;
+  --panel-header-gap: 4px;
+}
+
+.panelTitle {
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.panelNote {
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.mapBody {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 16px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.legendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legendRing {
+  width: 9px;
+  height: 9px;
+  border: 2px solid;
+  border-radius: var(--radius-pill);
+  box-sizing: border-box;
+}
+
+.legendNote {
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.inspectorBody {
+  padding: 16px 14px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.moreWrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.moreChip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-chip-alt);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: var(--fs-11);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.moreChip:hover {
+  background: var(--bg-chip-hover);
+  color: var(--text);
+}
+
+.morePopover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  width: 280px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-panel);
+  background: var(--bg-raised);
+  box-shadow: 0 12px 30px rgb(0 0 0 / 45%);
+  box-sizing: border-box;
+}
+
+.moreHeading {
+  padding: 4px 4px 6px;
+  font-size: var(--fs-11);
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.moreList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.moreItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+}
+
+.moreInfo {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.moreLabel {
+  overflow: hidden;
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.moreMeta {
+  font-family: var(--font-mono);
+  font-size: var(--fs-10);
+  color: var(--text-muted);
+}
+
+.pinButton {
+  flex: none;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.pinButton:hover {
+  background: var(--bg-chip-hover);
+  color: var(--text);
+}
+
+.focusTitle {
+  margin-left: auto;
+  padding-right: 8px;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+
+.clearFocus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-height: 30px;
+  padding: 0 10px;
+  background: var(--bg-chip-alt);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-chip);
+  font: inherit;
+  font-size: var(--fs-12);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.clearFocus:hover {
+  background: var(--bg-chip-hover);
+}
+
+.clearIcon {
+  font-size: var(--fs-11);
+}

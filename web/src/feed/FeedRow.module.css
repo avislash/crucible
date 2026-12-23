@@ -1,0 +1,186 @@
+.row,
+.gap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-row);
+  box-sizing: border-box;
+}
+
+.row:hover {
+  background: var(--bg-row-hover);
+}
+
+.rowSelected {
+  background: var(--bg-selected);
+}
+
+.rowButton {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowButton:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+.line1,
+.gapLine {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-11);
+}
+
+.agent {
+  color: var(--text-secondary);
+}
+
+.time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.command {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.line3 {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+}
+
+.route {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.resultOk {
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+.resultText {
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.resultDanger {
+  color: var(--danger);
+  white-space: nowrap;
+}
+
+.resultMuted {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.gap {
+  font-size: var(--fs-12);
+}
+
+.gapWarning {
+  color: var(--warn);
+}
+
+.gapText {
+  color: var(--warn);
+}
+
+.gapDetail {
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.rowLayout {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.rowMain {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rowActions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.dismissButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-muted);
+  line-height: 0;
+  cursor: pointer;
+}
+
+.dismissButton:hover {
+  background: var(--bg-chip-hover);
+  color: var(--text);
+}
+
+.dismissButton:focus-visible,
+.undoButton:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+.undoButton {
+  min-height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.undoButton:hover {
+  background: var(--bg-chip-hover);
+  color: var(--text);
+}
+
+.rowDimmed {
+  opacity: 0.55;
+}

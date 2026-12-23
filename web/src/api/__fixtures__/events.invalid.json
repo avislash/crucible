@@ -1,0 +1,403 @@
+[
+  {
+    "name": "bad v",
+    "event": {
+      "v": 2,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "id without evt_ prefix",
+    "event": {
+      "v": 1,
+      "id": "01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "id containing I",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0I",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "id containing L",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0L",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "id containing O",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0O",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "id containing U",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0U",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "id starting with 8",
+    "event": {
+      "v": 1,
+      "id": "evt_8JD6R2V5Q8Z4N7K3M9X2B1C0DA",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "bad ts",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24 14:02:12Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "empty machine",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "null session on a non-gap event",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": null,
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "uppercase hex in a cs_ session",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789ABCDEF",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "15-hex cs_ session",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcde",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "129-char cc_ session",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "bad parent_session",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": "parent_123",
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "empty harness",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "empty source",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "unknown kind",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "tool.foo",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "non-string target",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": 42,
+      "data": {}
+    }
+  },
+  {
+    "name": "span with numeric span_id",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "span": { "trace_id": "trace_01", "span_id": 42 },
+      "data": {}
+    }
+  },
+  {
+    "name": "data null",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": null
+    }
+  },
+  {
+    "name": "data array",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": []
+    }
+  },
+  {
+    "name": "id with uppercase EVT_ prefix",
+    "event": {
+      "v": 1,
+      "id": "EVT_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T14:02:12.345Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "lowercase t and z in ts",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24t14:02:12.345z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "ts with Feb 30",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-02-30T00:00:00Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  },
+  {
+    "name": "ts with hour 24",
+    "event": {
+      "v": 1,
+      "id": "evt_01JD6R2V5Q8Z4N7K3M9X2B1C0D",
+      "ts": "2026-11-24T24:00:00Z",
+      "machine": "laptop",
+      "session": "cs_0123456789abcdef",
+      "parent_session": null,
+      "harness": "claude-code",
+      "kind": "prompt",
+      "source": "claude",
+      "target": "",
+      "data": {}
+    }
+  }
+]

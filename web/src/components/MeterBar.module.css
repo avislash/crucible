@@ -1,0 +1,35 @@
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.label {
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.value {
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+}
+
+.track {
+  height: 6px;
+  overflow: hidden;
+  background: var(--border-subtle);
+  border-radius: var(--radius-meter);
+}
+
+.fill {
+  height: 100%;
+  border-radius: var(--radius-meter);
+}

@@ -1,0 +1,320 @@
+.row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.row:hover {
+  background: var(--bg-row-hover);
+}
+
+.rowGrid {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr) 130px 150px 180px;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 18px;
+  font-size: var(--fs-14);
+}
+
+.machineCell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.machineIdentity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pairedDate {
+  padding-left: 16px;
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  white-space: nowrap;
+}
+
+.revoked {
+  opacity: 0.55;
+}
+
+.machineName {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cap {
+  padding: 3px 8px;
+  border-radius: var(--radius-chip);
+  background: var(--bg-disabled);
+  color: var(--text-secondary);
+  font-size: var(--fs-12);
+}
+
+.capDanger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.seenFresh {
+  color: var(--text-secondary);
+  font-size: var(--fs-13);
+}
+
+.seenOld {
+  color: var(--warn);
+  font-size: var(--fs-13);
+}
+
+.terminalCell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.notApplicable {
+  color: var(--text-faint);
+  font-size: var(--fs-13);
+}
+
+.terminalToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.terminalToggle:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+.terminalToggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.terminalOn {
+  color: var(--ok);
+}
+
+.terminalTrack {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 22px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  box-sizing: border-box;
+  transition: background 120ms ease;
+}
+
+.terminalOn .terminalTrack {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+
+.terminalThumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform 120ms ease;
+}
+
+.terminalOn .terminalThumb {
+  background: var(--bg-app);
+  transform: translateX(16px);
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.revoke {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  background: transparent;
+  color: var(--danger-text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.revoke:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.revokedActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.remove {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-card);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  font-family: var(--font-sans);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.confirm {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.confirmText {
+  font-size: var(--fs-12);
+  color: var(--text-secondary);
+}
+
+.confirmButtons {
+  display: flex;
+  gap: 6px;
+}
+
+.cancel {
+  min-height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.confirmRevoke {
+  min-height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-chip);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  font-family: var(--font-sans);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cancel:disabled,
+.confirmRevoke:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.rowError {
+  padding: 0 18px 12px;
+  color: var(--danger-fg);
+  font-size: var(--fs-12);
+}
+
+/* Phone layout: the desktop grid becomes a compact card with stacked areas. */
+.phone {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-phone-card);
+  background: var(--bg-raised);
+}
+
+.phone:hover {
+  background: var(--bg-raised);
+}
+
+.phone .rowGrid {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'machine seen'
+    'caps caps'
+    'terminal terminal'
+    'actions actions';
+  gap: 10px 12px;
+  padding: 12px 14px;
+}
+
+.phone .machineCell {
+  grid-area: machine;
+}
+
+.phone .machineIdentity {
+  max-width: 100%;
+}
+
+.phone .caps {
+  grid-area: caps;
+}
+
+.phone .seenFresh,
+.phone .seenOld {
+  grid-area: seen;
+  justify-self: end;
+}
+
+.phone .terminalCell {
+  grid-area: terminal;
+}
+
+.phone .actions {
+  grid-area: actions;
+}
+
+.phone .terminalToggle {
+  min-height: 44px;
+}
+
+.phone .revoke {
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+.phone .cancel,
+.phone .confirmRevoke {
+  min-height: 44px;
+  padding: 0 12px;
+}
+
+.phone .rowError {
+  padding: 0 14px 12px;
+  font-size: var(--fs-13);
+}

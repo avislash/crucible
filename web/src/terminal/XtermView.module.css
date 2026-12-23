@@ -1,0 +1,11 @@
+.container {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  padding: 12px 14px;
+  box-sizing: border-box;
+}
+
+.dimmed {
+  opacity: 0.6;
+}

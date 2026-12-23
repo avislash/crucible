@@ -1,0 +1,9 @@
+.dot {
+  display: inline-block;
+  flex: none;
+  border-radius: var(--radius-pill);
+}
+
+.live {
+  animation: live var(--blink-duration) ease-in-out infinite;
+}

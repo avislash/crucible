@@ -1,0 +1,158 @@
+.back {
+  flex: none;
+  font-size: var(--fs-13);
+  text-decoration: none;
+}
+
+.title {
+  margin: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
+}
+
+.subtitle {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.readOnly {
+  margin-left: auto;
+  font-size: var(--fs-11);
+  color: var(--text-muted);
+}
+
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-14) var(--space-16);
+  box-sizing: border-box;
+}
+
+.empty {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.endedNote {
+  padding: var(--space-10) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--bg-chip-alt);
+  color: var(--text-secondary);
+  font-size: var(--fs-13);
+}
+
+.promptBubble {
+  align-self: flex-end;
+  max-width: 82%;
+  padding: var(--space-10) var(--space-12);
+  border-radius: var(--radius-sheet) var(--radius-sheet) var(--radius-badge) var(--radius-sheet);
+  background: var(--bg-bubble-user);
+  font-size: var(--fs-14);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.assistantText {
+  font-size: var(--fs-14);
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.toolCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  width: 100%;
+  padding: var(--space-10) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.toolRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  width: 100%;
+  min-width: 0;
+}
+
+.toolStatus {
+  flex: none;
+  font-size: var(--fs-12);
+}
+
+.statusOk {
+  color: var(--ok);
+}
+
+.statusDanger {
+  color: var(--danger);
+}
+
+.statusWarn {
+  color: var(--warn);
+}
+
+.toolName {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.toolArg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toolChevron {
+  flex: none;
+  font-size: var(--fs-12);
+  color: var(--text-faint);
+}
+
+.toolOutput {
+  display: block;
+  width: 100%;
+  padding: var(--space-8) var(--space-10);
+  border-radius: var(--radius-card);
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-11);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.runningLine {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  font-size: var(--fs-13);
+  color: var(--text-muted);
+}
